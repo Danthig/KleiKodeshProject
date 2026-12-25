@@ -53,7 +53,7 @@ jobs:
           go() { echo "go=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
           last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --exclude-drafts --json tagName,publishedAt --jq '[.[] | select(.tagName | test("^v[0-9]+([.][0-9]+)+$"))] | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | last')   # highest version, not newest date
           tag=$(jq -r .tagName <<<"$last")
-          if [ "$tag" = "null" ]; then
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
             echo "No stable release in this fork; using the official repository's latest release as the base."
             last=$(gh release view --repo KleiKodesh/KleiKodeshProject --json tagName,publishedAt)
             tag=$(jq -r .tagName <<<"$last")
