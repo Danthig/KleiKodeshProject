@@ -12,6 +12,10 @@
       "label": "HebrewBooks",
       "description": "Scanned books from HebrewBooks.org"
     },
+    "hbooksLibrary": {
+      "label": "HebrewBooks library",
+      "description": "Browse local HebrewBooks PDFs beside the reader"
+    },
     "folder": {
       "label": "Open file",
       "description": "Open a file or folder from this computer"

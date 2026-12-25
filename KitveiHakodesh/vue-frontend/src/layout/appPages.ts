@@ -14,6 +14,7 @@ export const APP_PAGES: Record<string, Component> = {
   '/fast-doc-view': defineAsyncComponent(() => import('@/features/fast-doc-view/FastDocViewRoutePage.vue')),
   '/settings': defineAsyncComponent(() => import('@/features/settings/SettingsPage.vue')),
   '/hebrewbooks': defineAsyncComponent(() => import('@/features/hebrewbooks/HebrewBooksPage.vue')),
+  '/hebrewbooks-library': defineAsyncComponent(() => import('@/features/hebrewbooks/HebrewBooksLibraryPage.vue')),
   '/search': defineAsyncComponent(() => import('@/features/full-text-search/FullTextSearchPage.vue')),
   '/websites': defineAsyncComponent(() => import('@/features/websites/WebsitesPage.vue')),
   '/web-view': defineAsyncComponent(() => import('@/features/websites/WebViewPage.vue')),

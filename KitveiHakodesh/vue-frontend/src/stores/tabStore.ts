@@ -79,6 +79,7 @@ export type TabRoute =
   | '/books'
   | '/book-view'
   | '/hebrewbooks'
+  | '/hebrewbooks-library'
   | '/search'
   | '/websites'
   | '/web-view'
@@ -999,6 +1000,7 @@ export const useTabStore = defineStore('tabs', () => {
     '/settings',
     '/books',
     '/hebrewbooks',
+    '/hebrewbooks-library',
     '/websites',
     '/file-search',
     '/user-space',
@@ -1013,6 +1015,7 @@ export const useTabStore = defineStore('tabs', () => {
     '/settings': t('stores.tabTitle.settings'),
     '/books': t('stores.tabTitle.catalog'),
     '/hebrewbooks': t('stores.tabTitle.hebrewbooks'),
+    '/hebrewbooks-library': t('stores.tabTitle.hebrewBooksLibrary'),
     '/websites': t('stores.tabTitle.websites'),
     '/file-search': t('stores.tabTitle.fileSearch'),
     '/user-space': t('stores.tabTitle.userSpace'),

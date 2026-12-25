@@ -5,6 +5,22 @@
     "pages": "{n} דפים"
   },
   "searchPlaceholder": "חפש ספרים, מחברים או נושאים...",
+  "library": {
+    "title": "ספריית היברו-בוקס",
+    "listLabel": "רשימת ספרי HebrewBooks",
+    "readerLabel": "קורא הספר",
+    "chooseFolder": "בחירת תיקיית ספרים",
+    "searchPlaceholder": "חיפוש בספרייה המקומית...",
+    "loading": "טוען ספרים...",
+    "loadFailed": "לא ניתן לטעון את תיקיית הספרים",
+    "openFailed": "לא ניתן לפתוח את הספר",
+    "chooseFolderPrompt": "בחר תיקיית HebrewBooks בהגדרות או כאן כדי להציג את הספרים המקומיים.",
+    "empty": "לא נמצאו קובצי PDF בתיקייה",
+    "noMatches": "לא נמצאו ספרים מתאימים",
+    "selectBook": "בחר ספר מהרשימה כדי לפתוח אותו כאן",
+    "other": "אחר",
+    "count": "{n} ספרים"
+  },
   "allTags": "הכל",
   "tagPills": "סינון לפי נושא",
   "noBooksFound": "לא נמצאו ספרים",

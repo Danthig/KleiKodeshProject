@@ -183,6 +183,7 @@ export function iconKeyForRoute(route: string, isOtzariaAddin = false): Document
     case '/books':
       return 'library'
     case '/hebrewbooks':
+    case '/hebrewbooks-library':
       return 'hbooks'
     case '/websites':
     case '/web-view':

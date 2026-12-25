@@ -12,6 +12,7 @@ const NAV_SIDE_PANEL_ROUTES: Partial<Record<string, TabRoute>> = {
   'קטלוג הספרים': '/books',
   חיפוש: '/search',
   'היברו-בוקס': '/hebrewbooks',
+  'ספריית היברו-בוקס': '/hebrewbooks-library',
   'חיפוש קבצים': '/file-search',
   'חיפוש תוכן בקבצים אישיים': '/user-space-search',
   'חיפוש בספרי היברו-בוקס': '/hebrewbooks-search',

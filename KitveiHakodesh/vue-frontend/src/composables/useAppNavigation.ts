@@ -33,6 +33,7 @@ export function useAppNavigation() {
     'קטלוג הספרים': '/books',
     הגדרות: '/settings',
     'היברו-בוקס': '/hebrewbooks',
+    'ספריית היברו-בוקס': '/hebrewbooks-library',
     'אתרים ותוספים': '/websites',
     'חיפוש קבצים': '/file-search',
     'חיפוש תוכן בקבצים אישיים': '/user-space-search',

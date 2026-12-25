@@ -28,10 +28,15 @@ export interface AppNavItem {
   description: string
 }
 
-function navItem(label: string, iconKey: DocumentIconKey, shortcut: string): AppNavItem {
+function navItem(
+  label: string,
+  iconKey: DocumentIconKey,
+  shortcut: string,
+  translationKey: string = iconKey,
+): AppNavItem {
   const icon = documentIcon(iconKey)
-  const text = t(`layout.nav.${iconKey}.label`)
-  const description = t(`layout.nav.${iconKey}.description`)
+  const text = t(`layout.nav.${translationKey}.label`)
+  const description = t(`layout.nav.${translationKey}.description`)
   return { label, text, icon: icon.icon24, color: icon.color || undefined, shortcut, description }
 }
 
@@ -42,6 +47,7 @@ const ALL_NAV_ITEMS: AppNavItem[] = [
   navItem('קטלוג הספרים', 'library', 'Alt+1'),
   navItem('חיפוש', 'search', 'Alt+2'),
   navItem('היברו-בוקס', 'hbooks', 'Alt+3'),
+  navItem('ספריית היברו-בוקס', 'hbooks', '', 'hbooksLibrary'),
   navItem(HEBREW_BOOKS_SEARCH, 'hbooksSearch', 'Alt+8'),
   navItem('פתח קובץ', 'folder', 'Alt+4'),
   navItem('חיפוש קבצים', 'fileSearch', 'Alt+5'),

@@ -12,6 +12,10 @@
       "label": "היברו-בוקס",
       "description": "ספרים סרוקים מאתר היברו-בוקס"
     },
+    "hbooksLibrary": {
+      "label": "ספריית היברו-בוקס",
+      "description": "עיון בקובצי HebrewBooks המקומיים, לצד קורא הספר"
+    },
     "folder": {
       "label": "פתח קובץ",
       "description": "פתיחת קובץ או תיקייה מהמחשב"

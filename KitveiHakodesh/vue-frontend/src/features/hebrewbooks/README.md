@@ -5,9 +5,13 @@ Browse and download Hebrew books from the HebrewBooks.org catalog with support f
 ## Files
 
 - `HebrewBooksPage.vue` — main catalog page with virtual scroller search
+- `HebrewBooksLibraryPage.vue` — local PDF library, alphabetically grouped beside the selected book
 - `HebrewBooksListItem.vue` — individual book list row
 - `useHebrewBooks.ts` — catalog search, book opening, and download triggers
 - `hebrewBooksCatalog.ts` — catalog search engine and URL generation
+- `hebrewBooksLibrary.ts` — alphabetical grouping for the local library list
+
+The local library page lists PDFs directly inside the HebrewBooks storage folder selected in Settings or on the page. It resolves HebrewBooks filenames to catalog titles, opens the selected file in the embedded PDF reader, and keeps the online catalog and HebrewBooks DT search as separate destinations.
 
 ## How Books Open
 

@@ -5,6 +5,22 @@
     "pages": "{n} pages"
   },
   "searchPlaceholder": "Search books, authors or topics...",
+  "library": {
+    "title": "HebrewBooks library",
+    "listLabel": "HebrewBooks book list",
+    "readerLabel": "Book reader",
+    "chooseFolder": "Choose book folder",
+    "searchPlaceholder": "Search local library...",
+    "loading": "Loading books...",
+    "loadFailed": "Could not load the book folder",
+    "openFailed": "Could not open this book",
+    "chooseFolderPrompt": "Choose a HebrewBooks folder in Settings or here to show local books.",
+    "empty": "No PDF files were found in this folder",
+    "noMatches": "No matching books found",
+    "selectBook": "Choose a book from the list to open it here",
+    "other": "Other",
+    "count": "{n} books"
+  },
   "allTags": "All",
   "tagPills": "Filter by topic",
   "noBooksFound": "No books found",
