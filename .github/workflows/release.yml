@@ -53,6 +53,11 @@ jobs:
           go() { echo "go=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
           last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --exclude-drafts --json tagName,publishedAt --jq '[.[] | select(.tagName | test("^v[0-9]+([.][0-9]+)+$"))] | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | last')   # highest version, not newest date
           tag=$(jq -r .tagName <<<"$last")
+          if [ "$tag" = "null" ]; then
+            echo "No stable release in this fork; using the official repository's latest release as the base."
+            last=$(gh release view --repo KleiKodesh/KleiKodeshProject --json tagName,publishedAt)
+            tag=$(jq -r .tagName <<<"$last")
+          fi
           echo "last=$tag" >> "$GITHUB_OUTPUT"
           if [ "$SCHEDULED" != true ]; then go true "manual run"; fi
 
@@ -99,12 +104,14 @@ jobs:
         run: git fetch origin refs/notes/release:refs/notes/release || true
       - name: Gemini - version bump + release notes
         id: ai
+        if: ${{ inputs.test != true || secrets.GEMINI_API_KEY != '' }}
         shell: pwsh
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/ai-release-plan.ps1 -Auto:('${{ github.event_name }}' -eq 'schedule')
       - uses: actions/upload-artifact@v7
+        if: steps.ai.outcome == 'success'
         with:
           name: release-notes
           path: release-notes.json
@@ -182,8 +189,14 @@ jobs:
         shell: pwsh
         env:
           HB_MIRROR_JSON: ${{ secrets.HB_MIRROR_JSON }}
-        # The bucket settings ship sealed with a per-release key compiled into the service exe.
-        run: ./Build/seal-hb-mirror.ps1
+        # Without the private mirror settings, keep the official HebrewBooks handler only.
+        run: |
+          if ($env:HB_MIRROR_JSON) {
+            ./Build/seal-hb-mirror.ps1
+          } else {
+            Write-Warning 'HB_MIRROR_JSON is missing; this build will not include HebrewBooks mirror fallbacks.'
+            ./Build/seal-hb-mirror.ps1 -Json '{"publicMirrorUrlFormat":null}'
+          }
 
       - name: Dicta API key
         shell: pwsh
