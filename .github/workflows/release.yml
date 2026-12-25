@@ -25,6 +25,10 @@ on:
         description: Test run - build everything, publish nothing (files kept as artifacts)
         type: boolean
         default: false
+      release_notes:
+        description: Manual release notes in Markdown (skips Gemini)
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -89,7 +93,7 @@ jobs:
   # No notes = no release.
   plan:
     needs: gate
-    if: needs.gate.outputs.go == 'true' && needs.gate.outputs.renew != 'true'
+    if: needs.gate.outputs.go == 'true' && needs.gate.outputs.renew != 'true' && inputs.release_notes == ''
     # A test run still builds when Gemini is down (patch version, no notes).
     continue-on-error: ${{ inputs.test == true }}
     runs-on: ubuntu-latest
@@ -165,7 +169,7 @@ jobs:
   release:
     needs: [gate, plan, oldest-webview2]
     # A renewal release skips Gemini, so `plan` is skipped then.
-    if: always() && needs.gate.outputs.go == 'true' && needs.oldest-webview2.result == 'success' && (needs.plan.result == 'success' || needs.gate.outputs.renew == 'true' || inputs.test)
+    if: always() && needs.gate.outputs.go == 'true' && needs.oldest-webview2.result == 'success' && (needs.plan.result == 'success' || needs.gate.outputs.renew == 'true' || inputs.test || inputs.release_notes != '')
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -207,7 +211,7 @@ jobs:
         run: ./Build/seal-dicta-key.ps1
 
       - uses: actions/download-artifact@v8
-        if: needs.gate.outputs.renew != 'true'
+        if: needs.gate.outputs.renew != 'true' && inputs.release_notes == ''
         continue-on-error: ${{ inputs.test == true }}   # no notes when Gemini was down
         with:
           name: release-notes
@@ -273,8 +277,12 @@ jobs:
 
       - name: Release text
         shell: pwsh
+        env:
+          MANUAL_RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          if (Test-Path release-notes.json) {
+          if (-not [string]::IsNullOrWhiteSpace($env:MANUAL_RELEASE_NOTES)) {
+            [System.IO.File]::WriteAllText('release-notes.md', $env:MANUAL_RELEASE_NOTES.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+          } elseif (Test-Path release-notes.json) {
             ./.github/scripts/notes-to-markdown.ps1 -Json release-notes.json -Out release-notes.md
           } else {
             Set-Content release-notes.md 'Renewal release: the add-in signing certificate is renewed. No other changes.' -Encoding utf8
