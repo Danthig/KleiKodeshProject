@@ -94,6 +94,8 @@ jobs:
     continue-on-error: ${{ inputs.test == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     outputs:
       bump: ${{ steps.ai.outputs.bump }}
     steps:
@@ -104,10 +106,9 @@ jobs:
         run: git fetch origin refs/notes/release:refs/notes/release || true
       - name: Gemini - version bump + release notes
         id: ai
-        if: ${{ inputs.test != true || secrets.GEMINI_API_KEY != '' }}
+        if: ${{ inputs.test != true || env.GEMINI_API_KEY != '' }}
         shell: pwsh
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/ai-release-plan.ps1 -Auto:('${{ github.event_name }}' -eq 'schedule')
       - uses: actions/upload-artifact@v7
