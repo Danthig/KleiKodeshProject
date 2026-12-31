@@ -2,7 +2,10 @@
   "item": {
     "openInExplorer": "פתח בסייר הקבצים: {title}",
     "download": "הורד {title}",
-    "pages": "{n} דפים"
+    "pages": "{n} דפים",
+    "groupCount": "{n} ספרים",
+    "expandGroup": "הצג {n} מהדורות וחלקים",
+    "collapseGroup": "הסתר מהדורות וחלקים"
   },
   "searchPlaceholder": "חפש ספרים, מחברים או נושאים...",
   "library": {
@@ -26,6 +29,8 @@
     "next": "הבא",
     "page": "עמוד {n}",
     "other": "אחר",
+    "lettersLabel": "מעבר לאות בקטלוג",
+    "jumpToLetter": "מעבר לספרים באות {letter}",
     "count": "{n} ספרים"
   },
   "allTags": "הכל",

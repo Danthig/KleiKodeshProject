@@ -2,7 +2,10 @@
   "item": {
     "openInExplorer": "Open in File Explorer: {title}",
     "download": "Download {title}",
-    "pages": "{n} pages"
+    "pages": "{n} pages",
+    "groupCount": "{n} books",
+    "expandGroup": "Show {n} editions and parts",
+    "collapseGroup": "Hide editions and parts"
   },
   "searchPlaceholder": "Search books, authors or topics...",
   "library": {
@@ -26,6 +29,8 @@
     "next": "Next",
     "page": "Page {n}",
     "other": "Other",
+    "lettersLabel": "Jump to a catalog letter",
+    "jumpToLetter": "Jump to books starting with {letter}",
     "count": "{n} books"
   },
   "allTags": "All",

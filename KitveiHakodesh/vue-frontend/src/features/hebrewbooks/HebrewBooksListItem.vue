@@ -4,6 +4,8 @@ import {
   IconArrowDownload20Regular,
   IconFolderOpen20Regular,
   IconCheckmarkCircle16Filled,
+  IconChevronDown16Regular,
+  IconChevronLeft16Regular,
 } from '@iconify-prerendered/vue-fluent'
 import IconHebrewBooks from '@/components/IconHebrewBooks.vue'
 import { useI18n } from 'vue-i18n'
@@ -15,6 +17,10 @@ const props = defineProps<{
   focused?: boolean
   hasLocalFile?: boolean
   downloading?: boolean
+  groupCount?: number
+  groupExpanded?: boolean
+  groupKey?: string
+  groupChild?: boolean
   /** Details only, no download / folder buttons (the book view's add-from-HebrewBooks window). */
   hideActions?: boolean
 }>()
@@ -22,6 +28,7 @@ const emit = defineEmits<{
   'book-clicked': [book: HebrewBook, openInNewTab: boolean]
   'download-clicked': [book: HebrewBook]
   'reveal-clicked': [book: HebrewBook]
+  'group-toggle': [key: string]
 }>()
 
 const { t } = useI18n()
@@ -58,13 +65,26 @@ const tooltip = computed(() => {
 </script>
 
 <template>
-  <div dir="rtl" class="row" data-nav-item :title="tooltip">
+  <div dir="rtl" class="row" :class="{ 'is-group-child': groupChild }" data-nav-item :title="tooltip">
     <div
       class="item"
       :class="{ 'is-focused': focused, 'is-downloading': downloading }"
       @click="emit('book-clicked', book, wantsNewTab($event))"
       @auxclick.middle="emit('book-clicked', book, wantsNewTab($event))"
     >
+      <button
+        v-if="groupCount && groupCount > 1 && groupKey"
+        type="button"
+        class="group-toggle"
+        :aria-expanded="groupExpanded"
+        :aria-label="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
+        :title="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
+        tabindex="-1"
+        @click.stop="emit('group-toggle', groupKey)"
+      >
+        <IconChevronDown16Regular v-if="groupExpanded" />
+        <IconChevronLeft16Regular v-else />
+      </button>
       <div class="spine" :class="{ 'is-saved': hasLocalFile }" aria-hidden="true">
         <IconHebrewBooks class="spine-letter" />
         <IconCheckmarkCircle16Filled v-if="hasLocalFile" class="spine-check" />
@@ -74,6 +94,9 @@ const tooltip = computed(() => {
         <div class="title-line">
           <span class="title">{{ book.title }}</span>
           <span v-if="book.author" class="author">{{ book.author }}</span>
+          <span v-if="groupCount && groupCount > 1" class="group-count">
+            {{ $t('hebrewBooks.item.groupCount', { n: groupCount }) }}
+          </span>
         </div>
         <div v-if="infoParts.length" class="details">
           <template v-for="(part, i) in infoParts" :key="i">
@@ -136,6 +159,24 @@ const tooltip = computed(() => {
 .item.is-focused {
   background: color-mix(in srgb, var(--text-primary) 8%, transparent);
 }
+.row.is-group-child {
+  padding-inline-start: calc(var(--page-gutter, 12px) + 14px);
+}
+.group-toggle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--text-secondary);
+}
+.group-toggle:hover {
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  color: var(--text-primary);
+}
 
 /* ── Spine: a small book cover with the title's first letter ── */
 .spine {
@@ -194,6 +235,13 @@ const tooltip = computed(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.group-count {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 400;
+  white-space: nowrap;
 }
 /* Categories, pages, year, place: one dot-separated line; the tail is cut off when too long. */
 .details {

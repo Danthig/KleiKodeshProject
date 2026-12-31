@@ -20,6 +20,8 @@ namespace KitveiHakodesh.Core.HebrewBooks
         public int? Pages { get; set; }
         public string Categories { get; set; } = "";
         public bool HasLocalFile { get; set; }
+        /// <summary>All catalog entries with a matching title and author, when there are multiple.</summary>
+        public List<HebrewBook>? GroupBooks { get; set; }
     }
 
     /// <summary>

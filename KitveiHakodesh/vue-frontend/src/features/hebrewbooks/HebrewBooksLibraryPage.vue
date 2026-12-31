@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { WindowedScroller } from 'vue-windowed-scroller'
+import { WindowedScroller, type WindowedScrollerApi } from 'vue-windowed-scroller'
 import { IconSearch20Regular, IconFolderOpen20Regular, IconArrowDownload20Regular } from '@iconify-prerendered/vue-fluent'
 import { useI18n } from 'vue-i18n'
 import InputSpinner from '@/components/InputSpinner.vue'
 import LoadingAnimation from '@/components/LoadingAnimation.vue'
 import MessageBanner from '@/components/MessageBanner.vue'
 import PdfReaderView from '@/features/pdf-reader/PdfReaderView.vue'
+import { useHostInfiniteScroll } from '@/composables/useHostInfiniteScroll'
+import { useInputListNavigation } from '@/composables/useInputListNavigation'
 import HebrewBooksListItem from './HebrewBooksListItem.vue'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { disposeLocalFileHost, fetchHbPdfUrl, hbBrowse, hbSearch, openOfflineHbPdf, pickFolder, revealHbLocalFile } from '@/webview-host/bridge'
@@ -16,12 +18,14 @@ import { buildHebrewBooksLibraryRows } from './hebrewBooksLibrary'
 
 const PAGE_SIZE = 100
 const SEARCH_LIMIT = 200
+const HEBREW_LETTERS = Array.from('אבגדהוזחטיכלמנסעפצקרשת')
 
 const { t } = useI18n()
 const { hebrewBooksLocalFolder } = storeToRefs(useSettingsStore())
 const books = ref<HebrewBook[]>([])
 const query = ref('')
 const selectedBook = ref<HebrewBook | null>(null)
+const expandedGroups = ref(new Set<string>())
 const viewerUrl = ref<string | null>(null)
 const viewerPath = ref('')
 const loadError = ref('')
@@ -31,11 +35,19 @@ const opening = ref(false)
 const downloading = ref(false)
 const choosingFolder = ref(false)
 const folder = computed(() => hebrewBooksLocalFolder.value.trim())
-const rows = computed(() => buildHebrewBooksLibraryRows(books.value))
+const rows = computed(() => buildHebrewBooksLibraryRows(books.value, expandedGroups.value))
+const bookRows = computed(() =>
+  rows.value.flatMap((row, rowIndex) =>
+    row.kind === 'book' || row.kind === 'edition' ? [{ row, rowIndex, book: row.book }] : [],
+  ),
+)
 const pageCursors = ref<Array<number | null>>([null])
+const pageLengths = ref<number[]>([])
 const nextRank = ref<number | null>(null)
 const isSearching = computed(() => !!query.value.trim())
-const pageNumber = computed(() => pageCursors.value.length)
+const pageNumber = computed(() => Math.floor((pageCursors.value[pageCursors.value.length - 1] ?? 0) / PAGE_SIZE) + 1)
+const scroller = ref<WindowedScrollerApi | null>(null)
+const scrollerElement = computed(() => scroller.value?.scrollerElement ?? null)
 
 let requestGeneration = 0
 let openGeneration = 0
@@ -46,21 +58,38 @@ function releaseServedFile(path: string | null) {
   if (path) void nextTick(() => disposeLocalFileHost(path))
 }
 
-async function loadBrowsePage(afterRank: number | null, cursors: Array<number | null> = [null]) {
+async function scrollToFirstRow() {
+  await nextTick()
+  if (rows.value.length) void scroller.value?.scrollToIndex(0, { align: 'start' })
+}
+
+async function loadBrowsePage(afterRank: number | null, append = false): Promise<boolean> {
   const mine = ++requestGeneration
   loading.value = true
   loadError.value = ''
   try {
     const result = await hbBrowse(afterRank, folder.value || undefined, PAGE_SIZE)
-    if (mine !== requestGeneration) return
+    if (mine !== requestGeneration) return false
     if (result.error) throw new Error(result.error)
-    books.value = (result.books ?? []) as HebrewBook[]
+    const pageBooks = (result.books ?? []) as HebrewBook[]
+    books.value = append ? [...books.value, ...pageBooks] : pageBooks
     nextRank.value = result.nextRank ?? null
-    pageCursors.value = cursors
+    if (append) {
+      pageCursors.value = [...pageCursors.value, afterRank]
+      pageLengths.value = [...pageLengths.value, pageBooks.length]
+    } else {
+      pageCursors.value = [afterRank]
+      pageLengths.value = [pageBooks.length]
+      expandedGroups.value = new Set()
+      activeIndex.value = -1
+      await scrollToFirstRow()
+    }
+    return true
   } catch (error) {
-    if (mine !== requestGeneration) return
+    if (mine !== requestGeneration) return false
     loadError.value = error instanceof Error ? error.message : String(error)
     console.error('[hebrewbooks-library] could not browse the HebrewBooks catalog', error)
+    return false
   } finally {
     if (mine === requestGeneration) loading.value = false
   }
@@ -72,12 +101,16 @@ async function searchCatalog(term: string) {
   loadError.value = ''
   nextRank.value = null
   pageCursors.value = [null]
+  pageLengths.value = []
+  expandedGroups.value = new Set()
+  activeIndex.value = -1
   try {
     const result = await hbSearch(term, folder.value || undefined, SEARCH_LIMIT)
     if (mine !== requestGeneration) return
     if (result.error) throw new Error(result.error)
     if (result.superseded) return
     books.value = (result.books ?? []) as HebrewBook[]
+    await scrollToFirstRow()
   } catch (error) {
     if (mine !== requestGeneration) return
     loadError.value = error instanceof Error ? error.message : String(error)
@@ -101,16 +134,46 @@ watch(query, (term) => {
   searchTimer = setTimeout(() => void searchCatalog(term.trim()), 250)
 })
 
-async function nextPage() {
+async function nextPage(jumpToPage = false) {
   if (nextRank.value === null || loading.value || isSearching.value) return
   const cursor = nextRank.value
-  await loadBrowsePage(cursor, [...pageCursors.value, cursor])
+  const firstNewBookIndex = books.value.length
+  if (!await loadBrowsePage(cursor, true) || !jumpToPage) return
+  const firstNewBook = books.value[firstNewBookIndex]
+  const rowIndex = firstNewBook
+    ? rows.value.findIndex((row) => (row.kind === 'book' || row.kind === 'edition') && row.book.id === firstNewBook.id)
+    : -1
+  if (rowIndex >= 0) {
+    await nextTick()
+    void scroller.value?.scrollToIndex(rowIndex, { align: 'start' })
+  }
 }
 
 async function previousPage() {
-  if (pageCursors.value.length < 2 || loading.value || isSearching.value) return
-  const cursors = pageCursors.value.slice(0, -1)
-  await loadBrowsePage(cursors[cursors.length - 1] ?? null, cursors)
+  if (loading.value || isSearching.value) return
+  if (pageCursors.value.length < 2) {
+    const cursor = pageCursors.value[0]
+    if (cursor == null || cursor <= 0) return
+    const previousCursor = Math.max(0, cursor - PAGE_SIZE)
+    if (await loadBrowsePage(previousCursor, false)) nextRank.value = cursor
+    return
+  }
+  const cursor = pageCursors.value[pageCursors.value.length - 1] ?? null
+  const removedCount = pageLengths.value[pageLengths.value.length - 1] ?? 0
+  pageCursors.value = pageCursors.value.slice(0, -1)
+  pageLengths.value = pageLengths.value.slice(0, -1)
+  books.value = books.value.slice(0, Math.max(0, books.value.length - removedCount))
+  nextRank.value = cursor
+  activeIndex.value = -1
+  const previousPageStart = books.value.length - (pageLengths.value[pageLengths.value.length - 1] ?? books.value.length)
+  const firstBook = books.value[previousPageStart]
+  const rowIndex = firstBook
+    ? rows.value.findIndex((row) => (row.kind === 'book' || row.kind === 'edition') && row.book.id === firstBook.id)
+    : -1
+  if (rowIndex >= 0) {
+    await nextTick()
+    void scroller.value?.scrollToIndex(rowIndex, { align: 'start' })
+  }
 }
 
 function clearReader() {
@@ -175,6 +238,106 @@ async function openBook(book: HebrewBook) {
     if (mine === openGeneration) opening.value = false
   }
 }
+
+const { activeIndex, onKeydown } = useInputListNavigation({
+  getCount: () => bookRows.value.length,
+  onActivate: (index) => {
+    const book = bookRows.value[index]?.book
+    if (book) selectBook(book)
+  },
+  scrollIntoView: (index) => {
+    const rowIndex = bookRows.value[index]?.rowIndex
+    if (rowIndex != null) scroller.value?.revealIndex(rowIndex, { landMounted: true })
+  },
+  getFirstVisible: () => {
+    const firstVisible = scroller.value?.readFirstVisible(0, true)?.index
+    if (firstVisible == null) return undefined
+    const index = bookRows.value.findIndex((entry) => entry.rowIndex >= firstVisible)
+    return index >= 0 ? index : undefined
+  },
+})
+
+watch(activeIndex, (index) => {
+  const book = index < 0 ? undefined : bookRows.value[index]?.book
+  if (book) void openBook(book)
+})
+
+watch(bookRows, () => {
+  const selectedId = selectedBook.value?.id
+  const index = selectedId == null ? -1 : bookRows.value.findIndex((entry) => entry.book.id === selectedId)
+  activeIndex.value = index
+})
+
+function selectBook(book: HebrewBook) {
+  const index = bookRows.value.findIndex((entry) => entry.book.id === book.id)
+  if (index >= 0) activeIndex.value = index
+  void openBook(book)
+}
+
+function toggleGroup(key: string) {
+  const next = new Set(expandedGroups.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedGroups.value = next
+}
+
+function letterRowIndex(letter: string): number {
+  return rows.value.findIndex((row) => row.kind === 'letter' && row.letter === letter)
+}
+
+async function jumpToLetter(letter: string) {
+  if (loading.value) return
+  const targetOrder = HEBREW_LETTERS.indexOf(letter)
+  if (targetOrder < 0) return
+
+  if (!isSearching.value) {
+    const mine = ++requestGeneration
+    loading.value = true
+    loadError.value = ''
+    try {
+      const result = await hbBrowse(null, folder.value || undefined, PAGE_SIZE, letter)
+      if (mine !== requestGeneration) return
+      if (result.error) throw new Error(result.error)
+      if (result.startRank == null) return
+
+      books.value = (result.books ?? []) as HebrewBook[]
+      nextRank.value = result.nextRank ?? null
+      pageCursors.value = [result.startRank - 1]
+      pageLengths.value = [books.value.length]
+      expandedGroups.value = new Set()
+      activeIndex.value = -1
+    } catch (error) {
+      if (mine !== requestGeneration) return
+      loadError.value = error instanceof Error ? error.message : String(error)
+      console.error('[hebrewbooks-library] could not jump to a catalog letter', error)
+      return
+    } finally {
+      if (mine === requestGeneration) loading.value = false
+    }
+  }
+
+  const exactIndex = letterRowIndex(letter)
+  const laterIndex = rows.value.findIndex((row) =>
+    row.kind === 'letter' && HEBREW_LETTERS.indexOf(row.letter) >= targetOrder,
+  )
+  const firstLetterIndex = rows.value.findIndex((row) => row.kind === 'letter')
+  const rowIndex = exactIndex >= 0
+    ? exactIndex
+    : laterIndex >= 0
+      ? laterIndex
+      : isSearching.value
+        ? -1
+        : firstLetterIndex
+  if (rowIndex >= 0) {
+    await nextTick()
+    void scroller.value?.scrollToIndex(rowIndex, { align: 'start' })
+  }
+}
+
+useHostInfiniteScroll(scrollerElement, () => nextPage(), {
+  distance: 80,
+  canLoadMore: () => nextRank.value !== null && !loading.value && !isSearching.value,
+})
 
 async function downloadSelectedBook() {
   const book = selectedBook.value
@@ -271,6 +434,7 @@ onBeforeUnmount(() => {
             type="search"
             :placeholder="$t('hebrewBooks.library.searchPlaceholder')"
             :aria-label="$t('hebrewBooks.library.searchPlaceholder')"
+            @keydown="onKeydown"
           />
           <InputSpinner :active="loading" />
         </div>
@@ -289,34 +453,66 @@ onBeforeUnmount(() => {
         <div v-else-if="!loading && !books.length" class="hb-library-state">
           {{ isSearching ? $t('hebrewBooks.library.noMatches') : $t('hebrewBooks.library.empty') }}
         </div>
-        <WindowedScroller
-          v-else
-          :key="`${folder}:${query}:${pageNumber}`"
-          :count="rows.length"
-          class="hb-library-scroller"
-        >
-          <template #row="{ index }">
-            <div v-if="rows[index]?.kind === 'letter'" class="hb-library-letter">
-              {{ rows[index]?.letter === '#' ? $t('hebrewBooks.library.other') : rows[index]?.letter }}
-            </div>
-            <HebrewBooksListItem
-              v-else-if="rows[index]?.kind === 'book'"
-              :book="rows[index]!.book"
-              :focused="selectedBook?.id === rows[index]?.book.id"
-              :has-local-file="rows[index]!.book.hasLocalFile"
-              :downloading="downloading && selectedBook?.id === rows[index]?.book.id"
-              @book-clicked="(book) => openBook(book)"
-              @download-clicked="downloadBook"
-              @reveal-clicked="revealBookInFolder"
-            />
-          </template>
-        </WindowedScroller>
+        <div v-else class="hb-library-scroll-area">
+          <nav class="hb-library-alphabet" :aria-label="$t('hebrewBooks.library.lettersLabel')">
+            <button
+              v-for="letter in HEBREW_LETTERS"
+              :key="letter"
+              type="button"
+              :disabled="loading"
+              :aria-label="$t('hebrewBooks.library.jumpToLetter', { letter })"
+              :title="$t('hebrewBooks.library.jumpToLetter', { letter })"
+              @click="jumpToLetter(letter)"
+            >
+              {{ letter }}
+            </button>
+          </nav>
+          <WindowedScroller
+            ref="scroller"
+            :count="rows.length"
+            :row-source-version="rows"
+            class="hb-library-scroller"
+            tabindex="0"
+            @keydown="onKeydown"
+          >
+            <template #row="{ index }">
+              <div v-if="rows[index]?.kind === 'letter'" class="hb-library-letter">
+                {{ rows[index]?.letter === '#' ? $t('hebrewBooks.library.other') : rows[index]?.letter }}
+              </div>
+              <HebrewBooksListItem
+                v-else-if="rows[index]?.kind === 'book'"
+                :book="rows[index]!.book"
+                :focused="selectedBook?.id === rows[index]?.book.id || bookRows[activeIndex]?.book.id === rows[index]?.book.id"
+                :has-local-file="rows[index]!.book.hasLocalFile"
+                :downloading="downloading && selectedBook?.id === rows[index]?.book.id"
+                :group-count="rows[index]!.group.length"
+                :group-expanded="expandedGroups.has(rows[index]!.key)"
+                :group-key="rows[index]!.key"
+                @book-clicked="selectBook"
+                @group-toggle="toggleGroup"
+                @download-clicked="downloadBook"
+                @reveal-clicked="revealBookInFolder"
+              />
+              <HebrewBooksListItem
+                v-else-if="rows[index]?.kind === 'edition'"
+                :book="rows[index]!.book"
+                :focused="selectedBook?.id === rows[index]?.book.id || bookRows[activeIndex]?.book.id === rows[index]?.book.id"
+                :has-local-file="rows[index]!.book.hasLocalFile"
+                :downloading="downloading && selectedBook?.id === rows[index]?.book.id"
+                group-child
+                @book-clicked="selectBook"
+                @download-clicked="downloadBook"
+                @reveal-clicked="revealBookInFolder"
+              />
+            </template>
+          </WindowedScroller>
+        </div>
         <nav v-if="!isSearching && !loadError" class="hb-library-pages" :aria-label="$t('hebrewBooks.library.pagination')">
           <button type="button" :disabled="pageNumber === 1 || loading" @click="previousPage">
             {{ $t('hebrewBooks.library.previous') }}
           </button>
           <span>{{ $t('hebrewBooks.library.page', { n: pageNumber }) }}</span>
-          <button type="button" :disabled="nextRank === null || loading" @click="nextPage">
+          <button type="button" :disabled="nextRank === null || loading" @click="nextPage(true)">
             {{ $t('hebrewBooks.library.next') }}
           </button>
         </nav>
@@ -490,8 +686,52 @@ onBeforeUnmount(() => {
 
 .hb-library-scroller {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+.hb-library-scroll-area {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hb-library-alphabet {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-around;
+  width: 20px;
+  min-height: 0;
+  overflow-y: auto;
+  border-inline-start: 1px solid var(--border-color);
+}
+
+.hb-library-alphabet button {
+  flex: 1;
+  min-height: 10px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 9px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.hb-library-alphabet button:hover:not(:disabled) {
+  background: var(--hover-bg);
+  color: var(--text-primary);
+}
+
+.hb-library-alphabet button:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .hb-library-letter {

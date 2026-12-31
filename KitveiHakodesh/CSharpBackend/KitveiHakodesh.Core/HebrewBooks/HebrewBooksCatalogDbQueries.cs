@@ -49,6 +49,8 @@ namespace KitveiHakodesh.Core.HebrewBooks
         /// several times faster than reading the same list through fts5vocab.</summary>
         private const string WordsTable = "hebrewBooksSearchWords";
 
+        private const string LetterRanksTable = "hebrewBooksSearchLetters";
+
         private const string CreateSearchTablesSql =
             "DROP TABLE IF EXISTS " + SearchTable + ";"
             + "DROP TABLE IF EXISTS " + OrderTable + ";"
@@ -56,6 +58,19 @@ namespace KitveiHakodesh.Core.HebrewBooks
             + "CREATE VIRTUAL TABLE " + SearchTable + " USING fts5(text, content='', detail=none, tokenize='ascii');"
             + "CREATE TABLE " + OrderTable + "(rank INTEGER PRIMARY KEY, id INTEGER NOT NULL);"
             + "CREATE TABLE " + WordsTable + "(word TEXT NOT NULL)";
+
+        private const string CreateLetterRanksTableSql =
+            "DROP TABLE IF EXISTS " + LetterRanksTable + ";"
+            + "CREATE TABLE " + LetterRanksTable + "(letter TEXT PRIMARY KEY, rank INTEGER NOT NULL)";
+
+        private const string InsertLetterRankSql =
+            "INSERT INTO " + LetterRanksTable + "(letter, rank) VALUES (@letter, @rank)";
+
+        private const string SelectLetterRankSql =
+            "SELECT rank FROM " + LetterRanksTable + " WHERE letter >= @letter ORDER BY letter LIMIT 1";
+
+        private const string SelectLastLetterRankSql =
+            "SELECT rank FROM " + LetterRanksTable + " ORDER BY rank DESC LIMIT 1";
 
         private const string InsertSearchRowSql =
             "INSERT INTO " + SearchTable + "(rowid, text) VALUES (@rank, @text);"
@@ -85,6 +100,9 @@ namespace KitveiHakodesh.Core.HebrewBooks
 
         private const string SourceHashTableExistsSql =
             "SELECT count(*) FROM sqlite_master WHERE name = '" + SourceHashTable + "'";
+
+        private const string LetterRanksTableExistsSql =
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '" + LetterRanksTable + "'";
 
         private const string StoreSourceHashSql =
             "DROP TABLE IF EXISTS " + SourceHashTable + ";"
@@ -118,6 +136,17 @@ namespace KitveiHakodesh.Core.HebrewBooks
             "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
             + " FROM " + OrderTable + " o JOIN hebrewBooks h ON h.id = o.id"
             + " WHERE o.rank > @afterRank ORDER BY o.rank LIMIT @take";
+
+        private const string SelectBooksByTitleAuthorSql =
+            "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
+            + " FROM hebrewBooks h JOIN " + OrderTable + " o ON o.id = h.id"
+            + " WHERE trim(h.title) = trim(@title) COLLATE NOCASE"
+            + " AND trim(h.author) = trim(@author) COLLATE NOCASE"
+            + " ORDER BY o.rank";
+
+        private const string CreateTitleAuthorIndexSql =
+            "CREATE INDEX IF NOT EXISTS idx_hebrewBooks_title_author"
+            + " ON hebrewBooks(trim(title) COLLATE NOCASE, trim(author) COLLATE NOCASE)";
 
         private const string SelectSearchTextByRankSql =
             "SELECT o.rank, " + SearchTextExpression
@@ -256,35 +285,81 @@ namespace KitveiHakodesh.Core.HebrewBooks
             if (afterRank.HasValue) command.Parameters.AddWithValue("@afterRank", afterRank.Value);
             command.Parameters.AddWithValue("@take", pageSize + 1);
 
-            using var reader = command.ExecuteReader();
             int? nextRank = null;
             int readCount = 0;
             int lastRank = 0;
-            while (reader.Read())
+            using (var reader = command.ExecuteReader())
             {
-                ct.ThrowIfCancellationRequested();
-                if (readCount == pageSize)
+                while (reader.Read())
                 {
-                    nextRank = lastRank;
-                    break;
-                }
+                    ct.ThrowIfCancellationRequested();
+                    if (readCount == pageSize)
+                    {
+                        nextRank = lastRank;
+                        break;
+                    }
 
-                int rank = reader.GetInt32(0);
-                books.Add(new HebrewBook
-                {
-                    Id = reader.GetInt32(1),
-                    Title = reader.IsDBNull(2) ? "" : reader.GetString(2),
-                    Author = reader.IsDBNull(3) ? "" : reader.GetString(3),
-                    PrintingPlace = reader.IsDBNull(4) ? "" : reader.GetString(4),
-                    PrintingYear = reader.IsDBNull(5) ? "" : reader.GetString(5),
-                    Pages = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
-                    Categories = reader.IsDBNull(7) ? "" : reader.GetString(7),
-                });
-                lastRank = rank;
-                readCount++;
+                    int rank = reader.GetInt32(0);
+                    books.Add(new HebrewBook
+                    {
+                        Id = reader.GetInt32(1),
+                        Title = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                        Author = reader.IsDBNull(3) ? "" : reader.GetString(3),
+                        PrintingPlace = reader.IsDBNull(4) ? "" : reader.GetString(4),
+                        PrintingYear = reader.IsDBNull(5) ? "" : reader.GetString(5),
+                        Pages = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
+                        Categories = reader.IsDBNull(7) ? "" : reader.GetString(7),
+                    });
+                    lastRank = rank;
+                    readCount++;
+                }
             }
 
+            AttachGroupBooks(connection, books, ct);
             return (books, nextRank);
+        }
+
+        /// <summary>Reads the window containing this letter's first catalog row, or the nearest
+        /// later letter; if none exists, it uses the last available Hebrew letter.</summary>
+        public (List<HebrewBook> Books, int? NextRank, int? StartRank) BrowseStartingAtLetter(
+            string letter, int limit = 100, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(letter) || letter.Length != 1)
+                throw new ArgumentException("A single Hebrew letter is required.", nameof(letter));
+
+            string normalizedLetter = NormalizeHebrewCatalogLetter(letter[0]);
+            if (normalizedLetter.Length == 0)
+                throw new ArgumentException("A Hebrew letter is required.", nameof(letter));
+            if (!IsAvailable) return (new List<HebrewBook>(), null, null);
+
+            int pageSize = limit <= 0 ? 100 : Math.Min(limit, 200);
+            int? firstLetterRank;
+            using (var connection = SqliteConnectionFactory.OpenCorpusRead(_databasePath))
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = SelectLetterRankSql;
+                command.Parameters.AddWithValue("@letter", normalizedLetter);
+                object? result = command.ExecuteScalar();
+                if (result is not null && result is not DBNull)
+                {
+                    firstLetterRank = Convert.ToInt32(result, CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    command.Parameters.Clear();
+                    command.CommandText = SelectLastLetterRankSql;
+                    result = command.ExecuteScalar();
+                    firstLetterRank = result is null || result is DBNull
+                        ? null
+                        : Convert.ToInt32(result, CultureInfo.InvariantCulture);
+                }
+            }
+
+            if (!firstLetterRank.HasValue) return (new List<HebrewBook>(), null, null);
+
+            int startRank = ((firstLetterRank.Value - 1) / pageSize) * pageSize + 1;
+            var page = Browse(startRank - 1, pageSize, ct);
+            return (page.Books, page.NextRank, startRank);
         }
 
         /// <summary>
@@ -419,15 +494,36 @@ namespace KitveiHakodesh.Core.HebrewBooks
         }
 
         /// <summary>
-        /// (Re)builds the word index in a catalog file: every book's title, author and categories
-        /// through the catalog tokenizer. Run by CI after each catalog or tokenizer change
-        /// (HebrewBooksCatalogIndexBuilder); the app only reads the result. Returns false, and
-        /// leaves the file untouched, when the index already holds exactly this text.
+        /// (Re)builds the catalog's word, title-author, and letter-rank indexes. The word index
+        /// contains each book's title, author and categories through the catalog tokenizer.
+        /// Run by CI after catalog or tokenizer changes (HebrewBooksCatalogIndexBuilder); the
+        /// app only reads the result. Returns false and leaves the file untouched when all
+        /// catalog indexes are up to date.
         /// </summary>
         public static bool BuildSearchIndex(string databasePath)
         {
             using var connection = new SqliteConnection("Data Source=" + databasePath);
             connection.Open();
+
+            bool titleAuthorIndexExists;
+            using (var checkIndex = connection.CreateCommand())
+            {
+                checkIndex.CommandText = "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_hebrewBooks_title_author'";
+                titleAuthorIndexExists = Convert.ToInt64(checkIndex.ExecuteScalar()) == 1;
+            }
+
+            using (var index = connection.CreateCommand())
+            {
+                index.CommandText = CreateTitleAuthorIndexSql;
+                index.ExecuteNonQuery();
+            }
+
+            bool letterRanksTableExists;
+            using (var checkIndex = connection.CreateCommand())
+            {
+                checkIndex.CommandText = LetterRanksTableExistsSql;
+                letterRanksTableExists = Convert.ToInt64(checkIndex.ExecuteScalar()) == 1;
+            }
 
             // Materialize the rows once during index construction so browse pages share one
             // deterministic Hebrew-first order instead of sorting each page independently.
@@ -459,7 +555,11 @@ namespace KitveiHakodesh.Core.HebrewBooks
                 if (Convert.ToInt64(check.ExecuteScalar()) == 1)
                 {
                     check.CommandText = SelectSourceHashSql;
-                    if (check.ExecuteScalar() is string stored && stored == hash) return false;
+                    if (check.ExecuteScalar() is string stored && stored == hash)
+                    {
+                        if (!letterRanksTableExists) BuildLetterRanksTable(connection, rows);
+                        return !titleAuthorIndexExists || !letterRanksTableExists;
+                    }
                 }
             }
 
@@ -493,6 +593,7 @@ namespace KitveiHakodesh.Core.HebrewBooks
             // After the commit and merge: fts5vocab reads the written index.
             finish.CommandText = FillWordsTableSql;
             finish.ExecuteNonQuery();
+            BuildLetterRanksTable(connection, rows);
             // Last: a build that stopped earlier has no hash, so the next run builds again.
             finish.CommandText = StoreSourceHashSql;
             finish.Parameters.AddWithValue("@hash", hash);
@@ -501,6 +602,75 @@ namespace KitveiHakodesh.Core.HebrewBooks
             finish.CommandText = "VACUUM";
             finish.ExecuteNonQuery();
             return true;
+        }
+
+        private static void BuildLetterRanksTable(SqliteConnection connection,
+            List<(long Id, string Title, string SortTitle, string Text)> rows)
+        {
+            using var transaction = connection.BeginTransaction();
+            using var create = connection.CreateCommand();
+            create.Transaction = transaction;
+            create.CommandText = CreateLetterRanksTableSql;
+            create.ExecuteNonQuery();
+
+            using var insert = connection.CreateCommand();
+            insert.Transaction = transaction;
+            insert.CommandText = InsertLetterRankSql;
+            var letterParameter = insert.Parameters.Add("@letter", SqliteType.Text);
+            var rankParameter = insert.Parameters.Add("@rank", SqliteType.Integer);
+            var insertedLetters = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                string letter = HebrewCatalogInitial(rows[i].Title);
+                if (letter.Length == 0 || !insertedLetters.Add(letter)) continue;
+                letterParameter.Value = letter;
+                rankParameter.Value = i + 1;
+                insert.ExecuteNonQuery();
+            }
+            transaction.Commit();
+        }
+
+        private static void AttachGroupBooks(SqliteConnection connection, List<HebrewBook> books, CancellationToken ct)
+        {
+            using var lookup = connection.CreateCommand();
+            lookup.CommandText = SelectBooksByTitleAuthorSql;
+            var titleParameter = lookup.Parameters.Add("@title", SqliteType.Text);
+            var authorParameter = lookup.Parameters.Add("@author", SqliteType.Text);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var book in books)
+            {
+                string title = book.Title.Trim();
+                string author = book.Author.Trim();
+                if (title.Length == 0 || author.Length == 0) continue;
+
+                string key = title.Length.ToString(CultureInfo.InvariantCulture) + ":" + title
+                    + author.Length.ToString(CultureInfo.InvariantCulture) + ":" + author;
+                if (!visited.Add(key)) continue;
+
+                titleParameter.Value = title;
+                authorParameter.Value = author;
+                var group = new List<HebrewBook>();
+                using (var reader = lookup.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        group.Add(new HebrewBook
+                        {
+                            Id = reader.GetInt32(1),
+                            Title = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                            Author = reader.IsDBNull(3) ? "" : reader.GetString(3),
+                            PrintingPlace = reader.IsDBNull(4) ? "" : reader.GetString(4),
+                            PrintingYear = reader.IsDBNull(5) ? "" : reader.GetString(5),
+                            Pages = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
+                            Categories = reader.IsDBNull(7) ? "" : reader.GetString(7),
+                        });
+                    }
+                }
+
+                if (group.Count > 1) book.GroupBooks = group;
+            }
         }
 
         private static readonly CompareInfo HebrewTitleComparer = CultureInfo.GetCultureInfo("he-IL").CompareInfo;
@@ -528,6 +698,29 @@ namespace KitveiHakodesh.Core.HebrewBooks
                 if (char.IsLetter(character)) key.Append(character);
             return key.ToString();
         }
+
+        private static string HebrewCatalogInitial(string title)
+        {
+            foreach (char character in title)
+            {
+                if (character >= '\u05D0' && character <= '\u05EA')
+                    return NormalizeHebrewCatalogLetter(character);
+                if ((character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z'))
+                    return "";
+            }
+            return "";
+        }
+
+        private static string NormalizeHebrewCatalogLetter(char letter) => letter switch
+        {
+            '\u05DA' => "\u05DB",
+            '\u05DD' => "\u05DE",
+            '\u05DF' => "\u05E0",
+            '\u05E3' => "\u05E4",
+            '\u05E5' => "\u05E6",
+            >= '\u05D0' and <= '\u05EA' => letter.ToString(),
+            _ => "",
+        };
 
         private static int TitleGroup(string title)
         {

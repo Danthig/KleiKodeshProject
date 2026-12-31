@@ -10,6 +10,8 @@ export interface HebrewBook {
   categories: string
   /** True when {localFolder}/{id}.pdf exists on disk — stamped by C# during search. */
   hasLocalFile?: boolean
+  /** All catalog entries with this exact title and author, supplied on browse pages. */
+  groupBooks?: HebrewBook[]
   /** Set by the history store — most-recent access timestamp. */
   lastAccessed?: number
 }

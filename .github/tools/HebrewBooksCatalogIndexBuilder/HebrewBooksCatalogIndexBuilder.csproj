@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- CI tool (.github/workflows/hebrewbooks-catalog-index.yml): rebuilds the word index inside
-       HebrewBooksCatalog.db with Core's catalog tokenizer. -->
+  <!-- CI tool (.github/workflows/hebrewbooks-catalog-index.yml): rebuilds the catalog indexes
+       inside HebrewBooksCatalog.db. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>

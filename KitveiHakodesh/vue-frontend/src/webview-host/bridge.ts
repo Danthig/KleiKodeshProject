@@ -1385,16 +1385,18 @@ export function hbSearch(
   }))
 }
 
-/** Read one title-ordered HebrewBooks catalog window without loading the whole catalog. */
+/** Read one title-ordered HebrewBooks catalog window, optionally jumping to a letter. */
 export function hbBrowse(
   afterRank: number | null,
   localFolder?: string,
   limit = 100,
-): Promise<{ books?: unknown[]; nextRank?: number | null; error?: string }> {
-  return serviceCall<{ books?: unknown[]; nextRank?: number | null; error?: string }>('hbBrowse', {
+  letter?: string,
+): Promise<{ books?: unknown[]; nextRank?: number | null; startRank?: number | null; error?: string }> {
+  return serviceCall<{ books?: unknown[]; nextRank?: number | null; startRank?: number | null; error?: string }>('hbBrowse', {
     afterRank,
     localFolder: localFolder || '',
     limit,
+    letter,
   }).catch((err) => ({
     error: err instanceof Error ? err.message : 'Catalog error',
   }))

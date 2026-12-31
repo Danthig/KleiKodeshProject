@@ -978,7 +978,7 @@ public sealed class Dispatcher(
                 case "hbBrowse":
                 {
                     var args = MsgPack.De<HbBrowseArgs>(req.Args);
-                    var result = hebrewBooks.Browse(args.AfterRank, args.LocalFolder, args.Limit, ct);
+                    var result = hebrewBooks.Browse(args.AfterRank, args.LocalFolder, args.Limit, ct, args.Letter);
                     return RpcResponse.Ok(MsgPack.Ser(result));
                 }
 

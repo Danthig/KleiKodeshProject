@@ -519,21 +519,25 @@ public sealed class HbSearchResult
     public bool Superseded { get; set; }
 }
 
-/// <summary>Args for <c>hbBrowse</c>, the title-ordered, windowed HebrewBooks catalog list.</summary>
+/// <summary>Args for <c>hbBrowse</c>, the title-ordered, windowed HebrewBooks catalog list.
+/// A supplied letter targets the window containing that letter.</summary>
 [MessagePack.MessagePackObject(keyAsPropertyName: true)]
 public sealed class HbBrowseArgs
 {
     public int? AfterRank { get; set; }
     public int Limit { get; set; }
     public string? LocalFolder { get; set; }
+    public string? Letter { get; set; }
 }
 
-/// <summary>One window from <c>hbBrowse</c>. A null cursor means the catalog has ended.</summary>
+/// <summary>One window from <c>hbBrowse</c>. A null cursor means the catalog has ended.
+/// <c>StartRank</c> is set for a letter-targeted window.</summary>
 [MessagePack.MessagePackObject(keyAsPropertyName: true)]
 public sealed class HbBrowseResult
 {
     public List<HebrewBook> Books { get; set; } = new();
     public int? NextRank { get; set; }
+    public int? StartRank { get; set; }
     public string? Error { get; set; }
 }
 

@@ -205,19 +205,44 @@ public sealed class HebrewBooksService : IDisposable
         }
     }
 
-    /// <summary>Reads one title-ordered catalog window and marks books already in the user's
-    /// folder or the app's offline cache. It never downloads.</summary>
-    public HbBrowseResult Browse(int? afterRank, string? localFolder, int limit, CancellationToken ct)
+    /// <summary>Reads one title-ordered catalog window or a letter-targeted window and marks
+    /// books already in the user's folder or the app's offline cache. It never downloads.</summary>
+    public HbBrowseResult Browse(int? afterRank, string? localFolder, int limit, CancellationToken ct, string? letter = null)
     {
         if (_catalog is null)
             return new HbBrowseResult { Error = "HebrewBooks catalog is not installed." };
 
-        var page = _catalog.Browse(afterRank, limit, ct);
-        foreach (var book in page.Books)
+        List<HebrewBook> books;
+        int? nextRank;
+        int? startRank = null;
+        if (string.IsNullOrWhiteSpace(letter))
+        {
+            var page = _catalog.Browse(afterRank, limit, ct);
+            books = page.Books;
+            nextRank = page.NextRank;
+        }
+        else
+        {
+            var page = _catalog.BrowseStartingAtLetter(letter, limit, ct);
+            books = page.Books;
+            nextRank = page.NextRank;
+            startRank = page.StartRank;
+        }
+
+        foreach (var book in books)
+        {
             book.HasLocalFile = _downloader.IsOnDisk(
                 book.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
+            if (book.GroupBooks is null) continue;
+            foreach (var groupBook in book.GroupBooks)
+            {
+                if (groupBook.Id == book.Id) continue;
+                groupBook.HasLocalFile = _downloader.IsOnDisk(
+                    groupBook.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
+            }
+        }
 
-        return new HbBrowseResult { Books = page.Books, NextRank = page.NextRank };
+        return new HbBrowseResult { Books = books, NextRank = nextRank, StartRank = startRank };
     }
 
     public async Task<HbAcquireResult> AcquireAsync(string bookId, string? localFolder, bool allowDownload, CancellationToken ct)
