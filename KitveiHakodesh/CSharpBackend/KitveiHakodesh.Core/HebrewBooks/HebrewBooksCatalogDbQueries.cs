@@ -140,7 +140,8 @@ namespace KitveiHakodesh.Core.HebrewBooks
         private const string SelectBooksByTitleAuthorSql =
             "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
             + " FROM hebrewBooks h JOIN " + OrderTable + " o ON o.id = h.id"
-            + " WHERE trim(h.title) = trim(@title) COLLATE NOCASE"
+            + " WHERE (trim(h.title) = trim(@title) COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @titlePattern ESCAPE '\\' COLLATE NOCASE)"
             + " AND trim(h.author) = trim(@author) COLLATE NOCASE"
             + " ORDER BY o.rank";
 
@@ -635,6 +636,7 @@ namespace KitveiHakodesh.Core.HebrewBooks
             using var lookup = connection.CreateCommand();
             lookup.CommandText = SelectBooksByTitleAuthorSql;
             var titleParameter = lookup.Parameters.Add("@title", SqliteType.Text);
+            var titlePatternParameter = lookup.Parameters.Add("@titlePattern", SqliteType.Text);
             var authorParameter = lookup.Parameters.Add("@author", SqliteType.Text);
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -644,11 +646,13 @@ namespace KitveiHakodesh.Core.HebrewBooks
                 string author = book.Author.Trim();
                 if (title.Length == 0 || author.Length == 0) continue;
 
-                string key = title.Length.ToString(CultureInfo.InvariantCulture) + ":" + title
+                string groupTitle = GroupTitle(title);
+                string key = groupTitle.Length.ToString(CultureInfo.InvariantCulture) + ":" + groupTitle
                     + author.Length.ToString(CultureInfo.InvariantCulture) + ":" + author;
                 if (!visited.Add(key)) continue;
 
                 titleParameter.Value = title;
+                titlePatternParameter.Value = EscapeLike(groupTitle) + " No. %";
                 authorParameter.Value = author;
                 var group = new List<HebrewBook>();
                 using (var reader = lookup.ExecuteReader())
@@ -672,6 +676,16 @@ namespace KitveiHakodesh.Core.HebrewBooks
                 if (group.Count > 1) book.GroupBooks = group;
             }
         }
+
+        private static string GroupTitle(string title)
+        {
+            // HebrewBooks prefixes periodical issue details with "No."; group by the series title.
+            int issueMarker = title.IndexOf(" No.", StringComparison.OrdinalIgnoreCase);
+            return issueMarker > 0 ? title[..issueMarker].TrimEnd() : title;
+        }
+
+        private static string EscapeLike(string value) =>
+            value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
         private static readonly CompareInfo HebrewTitleComparer = CultureInfo.GetCultureInfo("he-IL").CompareInfo;
         private static readonly CompareInfo EnglishTitleComparer = CultureInfo.GetCultureInfo("en-US").CompareInfo;

@@ -23,6 +23,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\KitveiHakodeshService\KitveiHakodeshService.csproj" />
+    <ProjectReference Include="..\..\FastDocView\FastDocView\FastDocView.csproj" />
+    <ProjectReference Include="..\SeforimLibrarySearchEngine\kitveihakodesh\lib\KitveiHakodesh.Search.csproj" />
+    <ProjectReference Include="..\SeforimLibrarySearchEngine\kitveihakodesh\lib\SeforimDbReading\KitveiHakodesh.SeforimDbReading.csproj" />
+    <ProjectReference Include="..\KitveiHakodesh.Semantic\KitveiHakodesh.Semantic.csproj" />
   </ItemGroup>
 
   <!-- .NET Framework, built by update-live-check.yml itself. -->

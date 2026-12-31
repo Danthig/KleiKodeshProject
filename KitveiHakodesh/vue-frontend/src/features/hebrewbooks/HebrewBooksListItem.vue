@@ -14,6 +14,7 @@ import { wantsNewTab, withNewTabHint } from '@/composables/useOpenInNewTab'
 
 const props = defineProps<{
   book: HebrewBook
+  displayTitle?: string
   focused?: boolean
   hasLocalFile?: boolean
   downloading?: boolean
@@ -54,7 +55,7 @@ const infoParts = computed(() =>
 
 const tooltip = computed(() => {
   const lines: string[] = []
-  if (props.book.title) lines.push(props.book.title)
+  if (props.displayTitle || props.book.title) lines.push(props.displayTitle || props.book.title)
   if (props.book.author) lines.push(props.book.author)
   if (tags.value.length) lines.push(tags.value.join(' • '))
   if (props.book.pages) lines.push(`📄 ${props.book.pages}`)
@@ -72,27 +73,27 @@ const tooltip = computed(() => {
       @click="emit('book-clicked', book, wantsNewTab($event))"
       @auxclick.middle="emit('book-clicked', book, wantsNewTab($event))"
     >
-      <button
-        v-if="groupCount && groupCount > 1 && groupKey"
-        type="button"
-        class="group-toggle"
-        :aria-expanded="groupExpanded"
-        :aria-label="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
-        :title="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
-        tabindex="-1"
-        @click.stop="emit('group-toggle', groupKey)"
-      >
-        <IconChevronDown16Regular v-if="groupExpanded" />
-        <IconChevronLeft16Regular v-else />
-      </button>
-      <div class="spine" :class="{ 'is-saved': hasLocalFile }" aria-hidden="true">
-        <IconHebrewBooks class="spine-letter" />
-        <IconCheckmarkCircle16Filled v-if="hasLocalFile" class="spine-check" />
+      <div class="spine" :class="{ 'is-saved': hasLocalFile }">
+        <IconHebrewBooks class="spine-letter" aria-hidden="true" />
+        <button
+          v-if="groupCount && groupCount > 1 && groupKey"
+          type="button"
+          class="group-toggle"
+          :aria-expanded="groupExpanded"
+          :aria-label="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
+          :title="$t(groupExpanded ? 'hebrewBooks.item.collapseGroup' : 'hebrewBooks.item.expandGroup', { n: groupCount })"
+          tabindex="-1"
+          @click.stop="emit('group-toggle', groupKey)"
+        >
+          <IconChevronDown16Regular v-if="groupExpanded" />
+          <IconChevronLeft16Regular v-else />
+        </button>
+        <IconCheckmarkCircle16Filled v-if="hasLocalFile" class="spine-check" aria-hidden="true" />
       </div>
 
       <div class="body">
         <div class="title-line">
-          <span class="title">{{ book.title }}</span>
+          <span class="title">{{ displayTitle || book.title }}</span>
           <span v-if="book.author" class="author">{{ book.author }}</span>
           <span v-if="groupCount && groupCount > 1" class="group-count">
             {{ $t('hebrewBooks.item.groupCount', { n: groupCount }) }}
@@ -163,14 +164,19 @@ const tooltip = computed(() => {
   padding-inline-start: calc(var(--page-gutter, 12px) + 14px);
 }
 .group-toggle {
+  position: absolute;
+  inset-block-start: -3px;
+  inset-inline-end: -3px;
+  z-index: 1;
   display: flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 24px;
+  width: 16px;
+  height: 16px;
   padding: 0;
   border-radius: 4px;
+  background: var(--bg-primary);
   color: var(--text-secondary);
 }
 .group-toggle:hover {

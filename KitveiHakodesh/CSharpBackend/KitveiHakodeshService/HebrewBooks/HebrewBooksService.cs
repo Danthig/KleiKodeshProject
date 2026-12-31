@@ -229,20 +229,21 @@ public sealed class HebrewBooksService : IDisposable
             startRank = page.StartRank;
         }
 
-        foreach (var book in books)
-        {
-            book.HasLocalFile = _downloader.IsOnDisk(
-                book.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
-            if (book.GroupBooks is null) continue;
-            foreach (var groupBook in book.GroupBooks)
-            {
-                if (groupBook.Id == book.Id) continue;
-                groupBook.HasLocalFile = _downloader.IsOnDisk(
-                    groupBook.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
-            }
-        }
+        StampBrowseLocalFiles(books, id => _downloader.IsOnDisk(
+            id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder));
 
         return new HbBrowseResult { Books = books, NextRank = nextRank, StartRank = startRank };
+    }
+
+    internal static void StampBrowseLocalFiles(IEnumerable<CoreHebrewBooks.HebrewBook> books, Func<int, bool> isOnDisk)
+    {
+        foreach (var book in books)
+        {
+            book.HasLocalFile = isOnDisk(book.Id);
+            if (book.GroupBooks is null) continue;
+            foreach (var groupBook in book.GroupBooks)
+                groupBook.HasLocalFile = groupBook.Id == book.Id ? book.HasLocalFile : isOnDisk(groupBook.Id);
+        }
     }
 
     public async Task<HbAcquireResult> AcquireAsync(string bookId, string? localFolder, bool allowDownload, CancellationToken ct)

@@ -115,6 +115,7 @@ for (int i = 0; i < args.Length; i++)
         case "--userdb-carryover-selftest": return KitveiHakodeshService.Tests.UserDbCarryOverCheck.Run() == 0 ? 0 : 1;
         case "--found-libraries-selftest": return KitveiHakodeshService.Tests.FoundLibrariesCheck.Run() == 0 ? 0 : 1;
         case "--hebrewbooks-download-selftest": return await KitveiHakodeshService.Tests.HebrewBooksDownloadCheck.Run() == 0 ? 0 : 1;
+        case "--hebrewbooks-browse-selftest": return KitveiHakodeshService.Tests.HebrewBooksBrowseCheck.Run() == 0 ? 0 : 1;
         case "--otzaria-notes-selftest": return KitveiHakodeshService.Tests.OtzariaNotesCheck.Run() == 0 ? 0 : 1;
         case "--personal-books-selftest": return KitveiHakodeshService.Tests.PersonalBooksMergeCheck.Run() == 0 ? 0 : 1;
         case "--notesbook-selftest": return KitveiHakodeshService.Tests.NotesBookCheck.Run() == 0 ? 0 : 1;

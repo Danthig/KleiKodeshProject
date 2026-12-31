@@ -14,7 +14,7 @@ import HebrewBooksListItem from './HebrewBooksListItem.vue'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { disposeLocalFileHost, fetchHbPdfUrl, hbBrowse, hbSearch, openOfflineHbPdf, pickFolder, revealHbLocalFile } from '@/webview-host/bridge'
 import type { HebrewBook } from './hebrewBooksCatalog'
-import { buildHebrewBooksLibraryRows } from './hebrewBooksLibrary'
+import { buildHebrewBooksLibraryRows, groupKeyForArrow } from './hebrewBooksLibrary'
 
 const PAGE_SIZE = 100
 const SEARCH_LIMIT = 200
@@ -239,7 +239,7 @@ async function openBook(book: HebrewBook) {
   }
 }
 
-const { activeIndex, onKeydown } = useInputListNavigation({
+const { activeIndex, onKeydown: onListKeydown } = useInputListNavigation({
   getCount: () => bookRows.value.length,
   onActivate: (index) => {
     const book = bookRows.value[index]?.book
@@ -256,6 +256,19 @@ const { activeIndex, onKeydown } = useInputListNavigation({
     return index >= 0 ? index : undefined
   },
 })
+
+function onKeydown(event: KeyboardEvent): boolean {
+  if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    const activeRow = bookRows.value[activeIndex.value]?.row
+    const key = groupKeyForArrow(activeRow, event.code, expandedGroups.value)
+    if (key) {
+      event.preventDefault()
+      toggleGroup(key)
+      return true
+    }
+  }
+  return onListKeydown(event)
+}
 
 watch(activeIndex, (index) => {
   const book = index < 0 ? undefined : bookRows.value[index]?.book
@@ -482,6 +495,7 @@ onBeforeUnmount(() => {
               <HebrewBooksListItem
                 v-else-if="rows[index]?.kind === 'book'"
                 :book="rows[index]!.book"
+                :display-title="rows[index]!.displayTitle"
                 :focused="selectedBook?.id === rows[index]?.book.id || bookRows[activeIndex]?.book.id === rows[index]?.book.id"
                 :has-local-file="rows[index]!.book.hasLocalFile"
                 :downloading="downloading && selectedBook?.id === rows[index]?.book.id"

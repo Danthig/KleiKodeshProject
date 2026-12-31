@@ -10,7 +10,7 @@ type HebrewBooksLibraryBookWithGroup<T extends HebrewBooksLibraryBook> = T & {
 
 export type HebrewBooksLibraryRow<T extends HebrewBooksLibraryBook = HebrewBooksLibraryBook> =
   | { kind: 'letter'; key: string; letter: string }
-  | { kind: 'book'; key: string; book: T; group: readonly T[] }
+  | { kind: 'book'; key: string; book: T; group: readonly T[]; displayTitle: string }
   | { kind: 'edition'; key: string; book: T; groupKey: string }
 
 function withoutMarks(value: string): string {
@@ -24,10 +24,28 @@ function initialOf(title: string): string {
   return ({ ך: 'כ', ם: 'מ', ן: 'נ', ף: 'פ', ץ: 'צ' } as Record<string, string>)[initial] ?? initial
 }
 
+function groupTitle(title: string): string {
+  const trimmed = title.trim()
+  const issueMarker = trimmed.toLocaleLowerCase('he').indexOf(' no.')
+  return issueMarker > 0 ? trimmed.slice(0, issueMarker).trimEnd() : trimmed
+}
+
 function groupKey(book: HebrewBooksLibraryBook): string | null {
-  const title = book.title.trim().toLocaleLowerCase('he')
+  const title = groupTitle(book.title).toLocaleLowerCase('he')
   const author = book.author?.trim().toLocaleLowerCase('he') ?? ''
   return title && author ? JSON.stringify([title, author]) : null
+}
+
+export function groupKeyForArrow(
+  row: HebrewBooksLibraryRow | undefined,
+  key: string,
+  expandedGroups: ReadonlySet<string>,
+): string | null {
+  if (row?.kind !== 'book' || row.group.length < 2) return null
+  const expanded = expandedGroups.has(row.key)
+  if (key === 'ArrowLeft' && !expanded) return row.key
+  if (key === 'ArrowRight' && expanded) return row.key
+  return null
 }
 
 export function buildHebrewBooksLibraryRows<T extends HebrewBooksLibraryBook>(
@@ -72,7 +90,13 @@ export function buildHebrewBooksLibraryRows<T extends HebrewBooksLibraryBook>(
     }
     const group = key ? orderedGroups.get(key)! : [book]
     const rowKey = key ?? String(book.id)
-    rows.push({ kind: 'book', key: rowKey, book, group })
+    rows.push({
+      kind: 'book',
+      key: rowKey,
+      book,
+      group,
+      displayTitle: key && group.length > 1 ? groupTitle(book.title) : book.title,
+    })
     if (key && group.length > 1 && expandedGroups.has(key)) {
       for (const edition of group.slice(1)) {
         rows.push({ kind: 'edition', key: String(edition.id), book: edition, groupKey: key })

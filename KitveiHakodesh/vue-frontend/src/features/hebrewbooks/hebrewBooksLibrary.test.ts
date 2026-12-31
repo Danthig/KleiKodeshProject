@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildHebrewBooksLibraryRows, type HebrewBooksLibraryBook } from './hebrewBooksLibrary'
+import { buildHebrewBooksLibraryRows, groupKeyForArrow, type HebrewBooksLibraryBook } from './hebrewBooksLibrary'
 
 const book = (id: number, title: string): HebrewBooksLibraryBook => ({
   id,
@@ -67,5 +67,32 @@ describe('buildHebrewBooksLibraryRows', () => {
     expect(rows.filter((row) => row.kind === 'book')).toHaveLength(1)
     const group = rows.find((row) => row.kind === 'book')
     expect(group?.kind === 'book' ? group.group.map((entry) => entry.id) : []).toEqual([1, 99])
+  })
+
+  it('groups numbered periodical issues under their shared series title', () => {
+    const issues = Array.from({ length: 22 }, (_, index) => ({
+      ...book(index + 1, `התקשרות No. ${index + 1} Kislev 5763`),
+      author: 'צעירי אגודת חב״ד באה״ק',
+    }))
+    const rows = buildHebrewBooksLibraryRows(issues)
+    const groups = rows.filter((row) => row.kind === 'book')
+
+    expect(groups).toHaveLength(1)
+    expect(groups[0]?.kind === 'book' ? groups[0].group : []).toHaveLength(22)
+    expect(groups[0]?.kind === 'book' ? groups[0].displayTitle : '').toBe('התקשרות')
+  })
+
+  it('uses left to expand a selected group and right to collapse it', () => {
+    const rows = buildHebrewBooksLibraryRows([
+      { ...book(1, 'ספר לדוגמה No. 1'), author: 'מחבר לדוגמה' },
+      { ...book(2, 'ספר לדוגמה No. 2'), author: 'מחבר לדוגמה' },
+    ])
+    const group = rows.find((row) => row.kind === 'book')
+    if (group?.kind !== 'book') throw new Error('Expected a grouped book row.')
+
+    expect(groupKeyForArrow(group, 'ArrowLeft', new Set())).toBe(group.key)
+    expect(groupKeyForArrow(group, 'ArrowRight', new Set())).toBeNull()
+    expect(groupKeyForArrow(group, 'ArrowRight', new Set([group.key]))).toBe(group.key)
+    expect(groupKeyForArrow(group, 'ArrowLeft', new Set([group.key]))).toBeNull()
   })
 })
