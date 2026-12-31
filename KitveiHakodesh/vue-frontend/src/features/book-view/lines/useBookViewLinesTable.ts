@@ -93,6 +93,8 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
   const categoryPath = ref<string[]>([])
   const protection = ref<BookProtection | null>(null)
   const publisherBanner = ref<string | null>(null)
+  /** The book is a file of the user's, with no text in the library (see BookInfo.sourceFilePath). */
+  const sourceFilePath = ref<string | null>(null)
   const isCommentary = ref(false)
 
   // Alternate versions: an OVERLAY over the same line ids (only the text changes), so
@@ -283,6 +285,7 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
     categoryPath.value = book?.categoryPath ?? []
     protection.value = book?.protection ?? null
     publisherBanner.value = book?.publisherBanner ?? null
+    sourceFilePath.value = book?.sourceFilePath ?? null
     hasCommentaries.value = !!(
       book?.hasTargumConnection ||
       book?.hasReferenceConnection ||
@@ -485,8 +488,8 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
     lines.value.markAllStale()
   }
 
-  /** A new book: everything of the old one goes; the book's open (`open`) reads it. */
-  function load(id: number) {
+  /** A new book (none: no book is shown): everything of the old one goes; the book's open (`open`) reads it. */
+  function load(id: number | undefined) {
     currentBookId = id
     openedBookId = undefined
     versionsAsked = undefined
@@ -500,7 +503,7 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
     userHighlightsByLine.clear()
     // The marker treatments scan the whole book's links: ask now, beside the book's open; the
     // text never waits for them (fetchWindow).
-    void options.wordLinkTreatments?.(id)
+    if (id != null) void options.wordLinkTreatments?.(id)
     hasVersions.value = false
     versions.value = []
     versionReadFailures.value = 0
@@ -509,6 +512,7 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
     versionsRetryTimer = undefined
     versionsUnknown = false
     activeVersionId.value = null
+    title.value = ''
     hebrewBooksEditions.value = []
     hebrewBooksTalmudPdfPath.value = null
     hebrewBooksTalmudPdfDownloadable.value = false
@@ -516,8 +520,8 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
 
   watch(
     () => bookId(),
-    (id) => {
-      if (id != null) load(id)
+    (id, previous) => {
+      if (id != null || previous != null) load(id)
     },
     { immediate: true },
   )
@@ -537,7 +541,7 @@ export function useLines(bookId: () => number | undefined, options: UseLinesOpti
   return {
     lineDecorations,
     lines, linesRevision, open, ensureLines, ensureLineIds, readLines,
-    hasCommentaries, hasRelatedBooks, hasTeamim, isCommentary, title, categoryPath, protection, publisherBanner,
+    hasCommentaries, hasRelatedBooks, hasTeamim, isCommentary, title, categoryPath, protection, publisherBanner, sourceFilePath,
     hasVersions, versions, versionReadFailures, activeVersionId, setVersion, loadVersions, loadHebrewBooksEditions,
     hebrewBooksEditions,
     hebrewBooksTalmudPdfPath,

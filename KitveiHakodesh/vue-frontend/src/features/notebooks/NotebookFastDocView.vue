@@ -13,6 +13,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
+import { useBookViewStore } from '@/stores/bookViewStore'
 import { showToast } from '@/composables/useToast'
 import { t } from '@/i18n'
 import FastDocViewPage from '@/features/fast-doc-view/FastDocViewPage.vue'
@@ -20,19 +21,22 @@ import FastDocViewRibbon from '@/features/fast-doc-view/ribbon/FastDocViewRibbon
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { usePaneNavigation } from '@/composables/usePaneNavigation'
 import { rememberEditing } from '@/features/fast-doc-view/fastDocViewFileEditing'
+import { failureText, isRefusal } from '@/features/fast-doc-view/fastDocViewRefusals'
 import { provideFileSaving } from '@/features/fast-doc-view/fastDocViewFileSaving'
-import { pickDocxSavePath } from '@/webview-host/bridge'
+import { pickDocxSavePath, revealFileInFolder } from '@/webview-host/bridge'
 import { useTabStore } from '@/stores/tabStore'
 import { provideNotebookDelete, provideRibbonTab } from '@/features/fast-doc-view/ribbon/fastDocViewRibbon'
 import type { FastDocViewRibbonContext } from '@/features/fast-doc-view/ribbon/fastDocViewRibbon'
 import { useHostElementSize } from '@/composables/useHostResizeObserver'
 import { paperSurface } from '@/components/pagedView/paperSurface'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { openingLook } from '@/features/fast-doc-view/fastDocViewDefaultView'
+import type { PagedFit } from '@fast-doc-view-paged'
 import { useShortcutsStore } from '@/shortcuts/shortcutsStore'
 import { useNotebookDraftRibbon, type NotebookDraftLooks, type NotebookRibbonCommand } from './useNotebookDraftRibbon'
 import type { FastDocViewEditingSession, FastDocViewEditorHooks } from '@/features/fast-doc-view/fastDocViewEditing'
 import { NotebookNotDeleted, saveHeldFiles, useNotebookDocument, type NotebookLocation } from './useNotebookDocument'
-import type { FastDocViewRunFormat } from '@/webview-host/notebooksApi'
+import { fastDocViewKeptVersions, type FastDocViewRunFormat } from '@/webview-host/notebooksApi'
 import { useNotebookNotices } from './useNotebookNotices'
 
 const props = defineProps<{ location: NotebookLocation; /** The tab of a file of the user's own: Save As moves it to the new file. */ tabId?: string }>()
@@ -86,17 +90,16 @@ const draftElement = ref<HTMLElement | null>(null)
  * (pagedView.ts fitZoom: the page and a 16 px gap at each side).
  */
 const DRAFT_PAGE_WIDTH = 11906 / 15, DRAFT_PAGE_HEIGHT = 16838 / 15, DRAFT_PAGE_GAP = 16, DRAFT_PAGE_MARGIN = 96, TEXT_FIT_PADDING = 12
-const draftFit = ref<'auto' | 'width' | 'page' | 'text' | null>('auto')
+const draftFit = ref<PagedFit | null>('auto')
 const draftOwnZoom = ref(1)
 const draftPaper = ref<string>()
 const draftTabStore = useTabStore()
 draftTabStore.getTabViewState(usePaneNavigation().activeTabId).then((saved) => {
-  if (!saved) return
-  const fit = saved.fastDocViewPagesFit
-  if (fit) draftFit.value = fit === 'manual' ? null : fit === 'actual' ? 'auto' : fit
-  else if (saved.fastDocViewZoom != null) draftFit.value = null
-  draftOwnZoom.value = (saved.fastDocViewZoom ?? 100) / 100
-  draftPaper.value = saved.fastDocViewPagesPaper
+  const chosen = useSettingsStore().fastDocViewDefaultLook
+  const look = openingLook(chosen && saved?.fastDocViewFile ? null : saved, chosen)     // a new notebook is another file: the default, once one is set
+  draftFit.value = look.pagesFit
+  draftOwnZoom.value = look.zoom / 100
+  draftPaper.value = saved?.fastDocViewPagesPaper
 }).catch((error) => console.error('[notebooks] reading the tab\'s zoom failed', error))
 const draftPages = ref<HTMLElement | null>(null)
 const { width: draftRoom, height: draftRoomHeight } = useHostElementSize(draftPages)
@@ -174,26 +177,32 @@ function sessionFor(filePath: string, startCaret?: { block: number; offset: numb
     filePath,
     startCaret,
     startFormat,
-    edit: (action, drawn, madeBy, inTurn) => notebook.edit(action, drawn, madeBy, inTurn),
-    drawLocally: (first, removed, texts) => notebook.drawLocally(first, removed, texts),
+    edit: notebook.edit,      // (itself: an argument left out here would be an edit made without it - a cut deleted that no clipboard holds)
+    opens: () => notebook.opens(),
+    drawLocally: (first, removed, added, texts) => notebook.drawLocally(first, removed, added, texts),
     paragraphText: (block, keepsCodes) => notebook.paragraphText(block, keepsCodes),
     knownText: (block) => notebook.knownText(block),
     save: () => notebook.save().catch(reportSaveFailed),
+    isSaved: () => notebook.isSaved(),
     noteTyped: (composing) => notebook.noteTyped(composing),
+    inputsWait: (areWaiting) => notebook.inputsWait(areWaiting),
     isLocked: () => savingAs.value,
     reloadAll: () => notebook.reloadAll(),
     recoverCopy: (documentId) => notebook.recover(documentId),
-    selectionText: (block, offset, endBlock, endOffset) => notebook.selectionText(block, offset, endBlock, endOffset),
-    selectionHtml: (block, offset, endBlock, endOffset) => notebook.selectionHtml(block, offset, endBlock, endOffset),
+    selectionText: (block, offset, endBlock, endOffset, sides) => notebook.selectionText(block, offset, endBlock, endOffset, sides),
+    selectionHtml: (block, offset, endBlock, endOffset, sides) => notebook.selectionHtml(block, offset, endBlock, endOffset, sides),
     noteText: (block, ordinal) => notebook.noteText(block, ordinal),
     noteProperties: () => notebook.noteProperties(),
-    paragraphLooks: (block, offset, noteOrdinal) => notebook.paragraphLooks(block, offset, noteOrdinal),
+    headerFooterState: (block) => notebook.headerFooterState(block),
+    headerFooterText: (story) => notebook.headerFooterText(story),
+    paragraphLooks: (block, offset, noteOrdinal, partName) => notebook.paragraphLooks(block, offset, noteOrdinal, partName),
     quickStyles: () => notebook.quickStyles(),
     editHistory: () => notebook.editHistory(),
     settled: () => notebook.settled(),
     find: (options, fromBlock, maxBlocks) => notebook.find(options, fromBlock, maxBlocks),
     findPlaces: (options, blocks) => notebook.findPlaces(options, blocks),
     findPlain: (find, ...range) => notebook.findPlain(find, ...range),
+    cellPlaces: (block, cells, isCell) => notebook.cellPlaces(block, cells, isCell),
     findTexts: (fromBlock, maxBlocks, containing) => notebook.findTexts(fromBlock, maxBlocks, containing),
     attachEditor: (editor) => {
       editorHooks = editor
@@ -364,8 +373,8 @@ function onDraftCompositionEnd(event: CompositionEvent) {
 function sendDraftEdit(action: Parameters<typeof notebook.edit>[0]) {
   pendingDraftEdits++
   draftEdits = draftEdits.then(() => notebook.edit(action)).catch((error) => {
-    console.error('[notebooks] typing in a new notebook failed', error)
-    showToast(messageOf(error), { variant: 'error', duration: 6000 })
+    console[isRefusal(error) ? 'warn' : 'error']('[notebooks] typing in a new notebook failed', error)
+    showToast(failureText(error, t), { variant: 'error', duration: 6000 })
     // the notebook was not made: the ribbon presses waiting for it go (never run long after, on a later key)
     if (!notebook.summary.value) pressedMeanwhile.length = 0
   }).finally(() => {
@@ -419,11 +428,28 @@ function endHandOver() {
 
 provideRibbonTab()
 
+/**
+ * What a save asked for by the user waits for: the typing sent, and this window's replaces, one not sent yet too. Held up for a second by a replace, this one's or another
+ * window's of the same file, it says so (VS Code tells of a slow save after 3 s, textFileEditorModel.ts doSave; that a replace holds it up cannot happen there).
+ */
+const ownTabId = usePaneNavigation().activeTabId
+// the tab was left and is shown again while its replace runs: nothing is drawn before that is over, so the question comes here too
+useBookViewStore().afterReplaces([ownTabId], () => {})
+function saveInTurn<T>(save: (ready: Promise<unknown>) => Promise<T>): Promise<T> {
+  const store = useBookViewStore(), own = store.runningReplacesOf([ownTabId])
+  if (own.length === 0 && !notebook.isReplacing()) return save(flushEditor())
+  const told = setTimeout(() => {
+    if (store.runningReplacesOf([ownTabId]).length > 0) showToast(t('fastDocView.findReplace.saveWaits'), { duration: 6000 })
+    else if (notebook.isReplacing()) showToast(t('fastDocView.findReplace.saveWaitsElsewhere'), { duration: 6000 })
+  }, 1000)
+  return save(Promise.all(own.map((one) => one.over)).then(flushEditor)).finally(() => clearTimeout(told))
+}
+
 // ---- A file of the user's own: File > Save / Save As, the AutoSave switch ----
 if (props.location.filePath) provideFileSaving({
   unsaved: notebook.hasUnsavedEdits,
   save: () => {
-    flushEditor().then(() => notebook.saveHeld())
+    saveInTurn(notebook.saveHeld)
       .then((saved) => { if (saved) showToast(t('fastDocView.saveFile.saved')) })
       .catch(reportSaveFailed)
   },
@@ -443,10 +469,10 @@ async function saveFileAs() {
   const target = await pickDocxSavePath(from)
   if (!target) return
   if (target.toLowerCase() === from.toLowerCase()) {
-    await flushEditor()
-    if (await notebook.saveHeld()) showToast(t('fastDocView.saveFile.saved'))
+    if (await saveInTurn(notebook.saveHeld)) showToast(t('fastDocView.saveFile.saved'))
     return
   }
+  await saveInTurn((ready) => ready)      // before the page takes no input: Escape may be needed to stop a replace
   savingAs.value = true
   try {
     await nextTick()
@@ -499,7 +525,12 @@ async function deleteNotebook(permanent: boolean) {
   await endDeleteQuestion()
   try {
     await flushEditor()
-    await notebook.remove(permanent)
+    const path = notebook.filePath()
+    const kept = await notebook.remove(permanent)
+    const onEnd = (isTold: boolean) => {
+      if (isTold) fastDocViewKeptVersions(path!, kept).catch((error) => console.error('[notebooks] the kept versions will be told again', error))
+    }
+    if (kept.length) showToast(t('notebooks.delete.keptVersions', { count: kept.length }), { duration: 10000, stays: true, onEnd, onClick: () => { void revealFileInFolder(kept[0]!) } })
   } catch (error) {
     const reason = messageOf(error)
     if (error instanceof NotebookNotDeleted && reason === 'cancelled') return
@@ -533,7 +564,7 @@ function saveNow(event: KeyboardEvent) {
   const inside = !!rootElement.value?.contains(event.target as Node | null)
   if (!inside && (event.target !== document.body || paneNavigation.takesKeys === false || document.querySelector('[aria-modal="true"]'))) return
   event.preventDefault()
-  flushEditor().then(() => notebook.save()).catch(reportSaveFailed)
+  saveInTurn(notebook.save).catch(reportSaveFailed)
 }
 </script>
 
@@ -608,6 +639,10 @@ function saveNow(event: KeyboardEvent) {
   overflow: auto;
   scrollbar-gutter: stable; /* the page's zoom follows the width: never the scrollbar's coming and going */
   background: var(--bg-secondary);
+}
+/* hidden scrollbars: centred as the Pages view that takes over is (main.css .reading-scroller) */
+:root.scrollbars-hidden .notebook-draft-pages {
+  padding-inline-start: calc(2 * var(--hidden-scrollbar-shift, 0px));
 }
 /* the template's page and text (NotebookTemplate.cs): A4, 2.54 cm margins, 14 pt, 1.25 of the font's single line (1.15) */
 .notebook-draft {

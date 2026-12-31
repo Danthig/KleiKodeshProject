@@ -3,7 +3,7 @@ import { useHebrewBooks } from '@/features/hebrewbooks/useHebrewBooks'
 import { NO_FILE, useLocalFileStore } from '@/stores/localFileStore'
 import { useTabStore, type Tab } from '@/stores/tabStore'
 import { peekBookViewState } from '@/stores/tabStatePersistence'
-import { isVstoEnvironment } from '@/webview-host/bridge'
+import { hasTabStrip } from '@/webview-host/tabMode'
 import type { HebrewBooksEdition, UserEdition } from '@/webview-host/queries.types'
 
 /** A HebrewBooks user item as an edition, so it opens like one. */
@@ -67,9 +67,9 @@ export function useBookEditionOpen() {
     return tabId
   }
 
-  /** Where a pick opens: `where`, except that the Word pane has no tabs of its own. */
+  /** Where a pick opens: `where`, except that single tab mode has no other tab. */
   function placeOf(where: EditionOpenPlace): EditionOpenPlace {
-    return where === 'tab' && isVstoEnvironment ? 'beside' : where
+    return where === 'tab' && !hasTabStrip() ? 'beside' : where
   }
 
   /**
@@ -77,8 +77,7 @@ export function useBookEditionOpen() {
    * after the reader agreed (the tab patches inside then pass the same guard without asking again).
    */
   function guardOtherPane(open: () => void): boolean {
-    const tab = tabStore.tabs.find((t) => t.id === paneNavigation.activeTabId)
-    const otherId = tab?.splitOf ?? (tab ? tabStore.splitPaneOf(tab.id)?.id : undefined)
+    const otherId = tabStore.otherPaneOf(paneNavigation.activeTabId)
     return !!otherId && tabStore.guardPdfLeave(otherId, open)
   }
 

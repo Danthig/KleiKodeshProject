@@ -9,6 +9,8 @@
 // Reading on the pages is the lines view's own (useBookViewTextInteractions + BookViewTextOverlays): select, copy,
 // highlights, notes, tooltips, the context menu, export. Each page line is a `[data-index]` row holding a `.line`, as they expect.
 // The page index is saved per book (bookPageLayoutStore); bookmarks and notes land on their exact word (usePagesBookmarkPoint).
+import type { LinkPassage } from '@/utils/appDeepLink'
+import { claimPassageLanding, flashPassage } from '../lines/linkPassage'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { watchDebounced } from '@vueuse/core'
 import type { PagedDocumentSource, PagedFit, PagedScrollMode, PagedSpreadMode } from '@fast-doc-view-paged'
@@ -29,7 +31,9 @@ import { ZOOM_CONFIG, PAGES_ZOOM_MIN, useZoomHandler } from '@/composables/useZo
 import type { ReadAloudWordMark } from '@/composables/readAloud/readAloudWordMark'
 import { useBookViewLineRenderer } from '../lines/useBookViewLineRenderer'
 import { applyWordLinkTreatments, createWordLinkTreatments } from '../lines/useWordLinkAnchors'
-import { altTocBreakSources, isAltTocLabelVisible, type AltTocLineLabels } from '../toc/altTocTextLabels'
+import { shownAltTocLabels as shownLabels, type AltTocLineLabels } from '../toc/altTocTextLabels'
+import { SEIF_LABEL_CLASS, SEIF_LABEL_OWN_LINE_CLASS, seifLabelHtml } from '../lines/seifLabel'
+import { escapeHtml } from '@/utils/htmlText'
 import { injectBookWordLinkTargets } from '../lines/bookWordLinkTargets'
 import type { LineItem, LinesTable } from '../lines/linesTable'
 import type { LineDecorations } from '../lines/useBookViewLinesTable'
@@ -75,6 +79,8 @@ const props = defineProps<{
   readLines: (start: number, end: number) => Promise<LineItem[]>
   bookProtection?: BookProtection | null
   noteToolArmed?: boolean
+  /** The exact text a link opened: landed on, and lit briefly. */
+  openPassage?: LinkPassage
   searchHighlightLineIndex?: number
   searchHighlightTerms?: string[]
   getActiveTocEntry?: (lineIndex: number) => TocEntry | null
@@ -184,6 +190,7 @@ const interactions = useBookViewTextInteractions({
   ensureLines: (start, end) => props.ensureLines(start, end),
   readLines: (start, end) => props.readLines(start, end),
   renderedLineContent: (raw, lineIndex, lineId) => lineContent(raw, lineIndex, lineId),
+  seifLabel: (lineIndex, contentAt) => shownLabels(props.altTocLabelMap, lineIndex, 'seifim', contentAt),
   selectionKey: () => `${props.activeVersionId ?? 0}:${props.lines.length}`,
   activeVersionId: () => props.activeVersionId,
   cleanTextFlags: () => cleanTextFlags.value,
@@ -195,6 +202,7 @@ const interactions = useBookViewTextInteractions({
   searchHighlightTerms: () => props.searchHighlightTerms,
   getActiveTocEntry: props.getActiveTocEntry,
   getTocPath: props.getTocPath,
+  currentTocPath: () => tabStore.activeTab.tocPath,
   onCtrlF: () => emit('ctrl-f'),
   onCreateBookmark: () => emit('createBookmark'),
   onShowCommentator: (lineId, commentaryBookId) => emit('showCommentator', lineId, commentaryBookId),
@@ -203,7 +211,7 @@ const interactions = useBookViewTextInteractions({
   onAnnotationsChanged: () => { annotationsRevision.value++ },
 })
 
-const { lineContent, forgetLines } = useBookViewLineRenderer(settingsStore, cleanTextFlags, () => ({
+const { lineContent, forgetLines, withOpenPassage } = useBookViewLineRenderer(settingsStore, cleanTextFlags, () => ({
   activeVersionId: props.activeVersionId,
   getHighlightsForLine: interactions.getHighlightsForLine,
   getNotesForLine: interactions.getNotesForLine,
@@ -224,20 +232,9 @@ const textLayout = computed(() => settingsStore.pagesTextLayout)
 // one per layout: it keeps the measuring pass's decisions for the pages drawn after it
 const pageDecorator = computed(() => createBookPageDecorator(layoutKey.value, textLayout.value.openingWord, props.getAltTocPaths))
 
-/** A line's alt-TOC labels of one type (the lines view's rule: none the text already shows nearby), joined with a middle dot. */
+/** A line's alt-TOC labels of one type, as the lines view shows them. */
 function shownAltTocLabels(index: number, type: keyof AltTocLineLabels): string | undefined {
-  const map = props.altTocLabelMap
-  if (!map?.size) return undefined
-  const contentAt = (i: number) => (i >= 0 ? props.lines.contentAt(i) : null)
-  const sources = type === 'breaks' ? altTocBreakSources(index, contentAt) : [index]
-  const shown: string[] = []
-  for (const source of sources) {
-    const labels = map.get(source)?.[type]
-    if (!labels?.length) continue
-    const near = [source, source - 1, source + 1, index].map(contentAt)
-    for (const label of labels) if (!isAltTocLabelVisible(label, near) && !shown.includes(label)) shown.push(label)
-  }
-  return shown.length ? shown.join(' · ') : undefined
+  return shownLabels(props.altTocLabelMap, index, type, (i) => props.lines.contentAt(i))
 }
 const attributeText = (text: string) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
 
@@ -256,6 +253,16 @@ async function renderLines(first: number, count: number) {
     if (window.notes instanceof Error) throw window.notes
     await applyWordLinkTreatments(window.anchors, treatments)
     keepWindow(window, window.notes)
+    // These lines' own text: the table may not hold it yet, and a number the text prints must be seen.
+    const drawnContents = new Map(window.rows.map(row => [row.lineIndex, row.content]))
+    // The two lines beside the window, read when a seif stands at its edge.
+    const firstRow = window.rows[0]?.lineIndex, lastRow = window.rows[window.rows.length - 1]?.lineIndex
+    for (const [edge, beside] of [[firstRow, (firstRow ?? 0) - 1], [lastRow, (lastRow ?? 0) + 1]] as const) {
+      if (edge == null || !props.altTocLabelMap?.get(edge)?.seifim || beside < 0 || beside >= props.lines.length) continue
+      if (props.lines.contentAt(beside) != null) continue
+      for (const line of await props.readLines(beside, beside + 1)) if (line.content != null) drawnContents.set(line.lineIndex, line.content)
+    }
+    const contentNear = (i: number) => drawnContents.get(i) ?? props.lines.contentAt(i)
     for (const row of window.rows) {
       // a heading (a TOC line) stands as a block even without heading markup: kept with the next line, never an opening word
       const isBlock = standsAsBlock(row.content) || headingSet.value.has(row.lineIndex)
@@ -265,6 +272,8 @@ async function renderLines(first: number, count: number) {
       if (row.lineIndex < first) continue                                    // the line before, read for the paragraph only
       let content = lineContent(row.content, row.lineIndex, row.id)
       if (textLayout.value.openingWord && startsParagraph) content = wrapOpeningWord(content, hostDocument)
+      // after the opening word, which is found inside one text node: a passage may start or end inside it
+      if (props.openPassage && props.activeVersionId == null) content = withOpenPassage(content, row.content, row.lineIndex, props.openPassage)
       // Paragraph view: a line that runs on is an inline block (the paging engine flows a run of them as one paragraph); the
       // space after it parts it from the next line, outside the line's own text
       const keepNext = (headingSet.value.has(row.lineIndex) ? ' data-keep-next' : '') + columnSpanAttribute(textLayout.value, row.content)
@@ -273,11 +282,13 @@ async function renderLines(first: number, count: number) {
       const breakLabel = startsBlock ? shownAltTocLabels(row.lineIndex, 'breaks') : undefined
       const inlineLabel = !startsBlock ? shownAltTocLabels(row.lineIndex, 'inlines') : undefined
       const labelAttribute = (breakLabel ?? inlineLabel) ? ` data-alt-toc="${attributeText((breakLabel ?? inlineLabel)!)}"` : ''
+      // the seif it opens: real text beside the line, not in it (seifLabel.ts)
+      const seif = shownLabels(props.altTocLabelMap, row.lineIndex, 'seifim', contentNear)
       blocks.push({
         index: row.lineIndex,
         html: runsOn
-          ? `<span class="book-page-line" data-index="${row.lineIndex}" data-paged-inline="reading-column-line book-page-line"><span class="line"${labelAttribute}>${content}</span> </span>`
-          : `<div class="reading-column-line book-page-line" data-index="${row.lineIndex}"${keepNext}><div class="line"${labelAttribute}>${content}</div></div>`,
+          ? `<span class="book-page-line" data-index="${row.lineIndex}" data-paged-inline="reading-column-line book-page-line">${seif ? `<span class="${SEIF_LABEL_CLASS}${startsParagraph ? ` ${SEIF_LABEL_OWN_LINE_CLASS}` : ''}"><b>${escapeHtml(seif)}</b> </span>` : ''}<span class="line"${labelAttribute}>${content}</span> </span>`
+          : `<div class="reading-column-line book-page-line" data-index="${row.lineIndex}"${keepNext}>${seifLabelHtml(seif)}<div class="line"${labelAttribute}>${content}</div></div>`,
       })
     }
     // the pages keep the HTML they measured: the renderer's own cache would only grow with every page read
@@ -294,7 +305,6 @@ async function openSource(): Promise<PagedDocumentSource> {
     stylesheet: '',
     isRightToLeft: true,
     sections: bookPageSections(textLayout.value),
-    anchors: [],
     // No per-line weights (the book's whole char-count list is not read): every line weighs the average.
     weights: new Int32Array(0),
     renderBlocks: renderLines,
@@ -307,7 +317,7 @@ async function openSource(): Promise<PagedDocumentSource> {
 const layoutKey = computed(() => `${bookId}|${props.activeVersionId ?? 0}|${cleanTextFlags.value}|${settingsStore.censorCacheKey}|${fontPx.value}|${props.bookHasTeamim ? 1 : 0}|${isParagraphView.value ? 'p' : 'l'}|${textLayoutKey.value}`)
 /** The text layout's part of the layout key: what changes where lines and pages break (a centred last line does not). */
 /** Bump when the pages' text rules change (spacing, kept paragraphs, levelling): page indexes saved under older rules are not used. */
-const PAGES_TEXT_RULES_VERSION = 7
+const PAGES_TEXT_RULES_VERSION = 8
 const textLayoutKey = computed(() => {
   const layout = textLayout.value
   const columns = !layout.twoColumns ? 1 : layout.headingsSpan ? 'h2' : 2
@@ -362,6 +372,18 @@ const bookmarkPoint = usePagesBookmarkPoint({
   jumpToLine: (lineIndex) => host.value?.jumpToBlock(lineIndex),
   revealRect: (rect) => host.value?.revealRect(rect),
 })
+
+let stopPassageFlash: (() => void) | null = null
+onBeforeUnmount(() => stopPassageFlash?.())
+// A link's exact text: its line opens at the top of the view, then the text itself, lit briefly, once its page is drawn.
+if (props.openPassage && props.initialLineIndex === props.openPassage.index && claimPassageLanding(props.openPassage)) {
+  const { index } = props.openPassage
+  const stop = watch(pagesElement, (element) => {
+    if (!element) return
+    stop()
+    void bookmarkPoint.scrollToLinkPassage(index).then(() => { stopPassageFlash = flashPassage(element) })
+  }, { flush: 'post' })
+}
 
 function lineIndexOfId(lineId: number, lineIndex?: number): number | undefined {
   return lineIndex ?? props.lines.indexOfId(lineId)
@@ -537,6 +559,30 @@ defineExpose({
   display: inline;
   content: attr(data-alt-toc) ' ';
   word-spacing: 0.6em;
+}
+/* a seif label: the same look, as real text that is selected and copied */
+[data-book-pages] .seif-label > b {
+  font-size: 0.85rem;
+  font-weight: 600;
+  opacity: 0.35;
+}
+[data-book-pages] div.seif-label {
+  text-align-last: start;
+  padding-block-end: 2px;
+  break-after: avoid; /* never at the foot of a page or column without its seif */
+}
+[data-book-pages] span.seif-label {
+  line-height: 0;
+  word-spacing: 0.6em;
+}
+[data-book-pages] span.seif-label-own-line {
+  display: block;
+  line-height: inherit;
+  text-align-last: start;
+  break-after: avoid;
+}
+[data-book-pages] span.seif-label > b {
+  word-spacing: normal;
 }
 /* the page layout dropdown: each paragraph's last line centred (a line row, or a paragraph of lines in paragraph view); a
    paragraph of one line keeps its alignment (the page decorator marks it) */

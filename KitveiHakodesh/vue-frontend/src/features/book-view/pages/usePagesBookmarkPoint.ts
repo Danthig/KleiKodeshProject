@@ -1,9 +1,11 @@
 // A bookmark's or a note's exact point on the Pages view: the lines view's rules (useBookViewLinesBookmarkPoint - letters
 // counted, never raw characters; a note's offsets without nikud and teamim), on page lines. A line cut by a page edge is
 // drawn twice (each copy clipped to its part): the point is taken in the copy where it is SHOWN.
+import { textRootOfRow } from '../lines/seifLabel'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { caretAt, positionAtLetterCount, positionAtStrippedOffset } from '../lines/useBookViewLinesBookmarkPoint'
 import { countLetters, rowOf, selectionPointInRow, snippetOf, SNIPPET_LENGTH, textBefore, type BookViewLinesBookmarkPoint } from '../lines/bookmarkPoint'
+import { LINK_PASSAGE_CLASS } from '../lines/linkPassage'
 import { rangeInOneCopy } from '../lines/splitLineCopies'
 
 export interface PagesBookmarkPointHost {
@@ -81,6 +83,17 @@ export function usePagesBookmarkPoint(host: PagesBookmarkPointHost) {
     }, () => selectionLetterCount > 0)
   }
 
+  /** The text a link opened, from its first marked word in the line. */
+  async function scrollToLinkPassage(lineIndex: number) {
+    await landRange(lineIndex, (row) => {
+      const mark = row.querySelector(`.${LINK_PASSAGE_CLASS}`)
+      if (!mark) return null
+      const range = row.ownerDocument.createRange()
+      range.selectNodeContents(mark)
+      return range
+    }, () => false)
+  }
+
   async function scrollToNoteRange(lineIndex: number, startOffset: number, endOffset: number) {
     await landRange(lineIndex, (row) => {
       const line = row.querySelector<HTMLElement>('.line') ?? row
@@ -110,7 +123,7 @@ export function usePagesBookmarkPoint(host: PagesBookmarkPointHost) {
       const caret = caretAt(container.ownerDocument, box.left + box.width / 2, Math.max(box.top, view.top) + 4)
       const row = caret ? rowOf(caret.node, container) : null
       if (!caret || !row) continue
-      const rowText = row.textContent ?? ''
+      const rowText = textRootOfRow(row).textContent ?? ''
       let wordStart = textBefore(row, caret.node, caret.offset).length
       while (wordStart > 0 && !/\s/.test(rowText[wordStart - 1]!)) wordStart--
       return {
@@ -122,5 +135,5 @@ export function usePagesBookmarkPoint(host: PagesBookmarkPointHost) {
     return null
   }
 
-  return { scrollToBookmarkPoint, scrollToNoteRange, readBookmarkPoint }
+  return { scrollToBookmarkPoint, scrollToNoteRange, scrollToLinkPassage, readBookmarkPoint }
 }

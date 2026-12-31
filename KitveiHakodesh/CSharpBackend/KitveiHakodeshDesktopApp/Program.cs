@@ -251,21 +251,29 @@ namespace KitveiHakodeshDesktopApp
             // the pages move them (Program.Docking, Program.TabMoves).
             AttachDocking(form);
             form.Viewer.ToolWindowOpened += (s, e) => AttachToolWindow(form, e.Window);
+            form.Viewer.RaiseAppWindow = key => RaisePageWindow(form, key);
             // The page opens extra windows of itself (VS Code model): full app windows with their own strip.
             form.Viewer.AppWindowRequested += (s, e) =>
             {
                 // The page's first window takes over the window shown at startup.
                 PageWindowForm window = TakeWaitingAppWindow(form, e.WindowKey);
+                PagePlace place = null;
                 if (window != null)
                 {
                     window.BecomeWindow(e.WindowKey);
                     e.KeepsPlace = true;
                 }
-                else window = new PageWindowForm(form, e.WindowKey);
+                else
+                {
+                    window = new PageWindowForm(form, e.WindowKey);
+                    place = TakePlaceBeforeReload(form, e.WindowKey);
+                    e.KeepsPlace = place != null;
+                }
                 e.Window = window;
                 e.ContentHost = window.Content;
                 e.ClosingByPage = () => window.ClosingByPage = true;
                 AddPageWindow(form, window);
+                if (place != null) ShowAt(window, place);
             };
             OpenWindows.Add(form);
             return form;
@@ -447,7 +455,7 @@ namespace KitveiHakodeshDesktopApp
             Application.SetCompatibleTextRenderingDefault(false);
             string request = GetOpenRequestArgument();
             // The plain harness hosts a file, so a deep link has nowhere to go here.
-            Application.Run(new PlainDebugForm(HostLink.TryParse(request) == null && DailyLearningLink.TryParse(request) == null ? request : null));
+            Application.Run(new PlainDebugForm(System.IO.File.Exists(request) ? request : null));
         }
 
         // ── Command-line argument parsing ─────────────────────────────────────────
@@ -469,7 +477,8 @@ namespace KitveiHakodeshDesktopApp
             string candidate = args[1];
             // Order matters only for clarity: a URL can never be an existing file path.
             if (HostLink.TryParse(candidate) != null || DailyLearningLink.TryParse(candidate) != null
-                || RecentLocationLink.TryParse(candidate) != null) return candidate;
+                || RecentLocationLink.TryParse(candidate) != null || WorkspaceLink.TryParse(candidate) != null
+                || PdfLink.TryParse(candidate) != null || PdfLink.TryParseArgument(candidate) != null) return candidate;
             return File.Exists(candidate) ? candidate : null;
         }
 

@@ -251,6 +251,43 @@ namespace KitveiHakodeshLib
             else raise();
         }
 
+        /// <summary>
+        /// Set by the host: takes the saved layout of the workspace the page is about to reload into (null when it has
+        /// none: its window opens where the reader is) and gives back that of the windows open now ('swapWindowLayout').
+        /// </summary>
+        public Func<string, string> SwapWindowLayout { get; set; }
+
+        private void HandleSwapWindowLayout(JsonElement root, string id)
+        {
+            string next = root.TryGetProperty("next", out var n) ? n.GetString() : null;
+            RaiseOnUi(() => _bridge.Reply(id, new { current = SwapWindowLayout?.Invoke(string.IsNullOrEmpty(next) ? null : next) ?? "" }));
+        }
+
+        /// <summary>
+        /// Set by the host: the page starts in another workspace than the app was closed in. Takes that workspace's saved
+        /// layout (null when it has none) for the windows waiting on screen, and gives back the layout the app was closed with
+        /// ('swapStartupLayout').
+        /// </summary>
+        public Func<string, string> SwapStartupLayout { get; set; }
+
+        private void HandleSwapStartupLayout(JsonElement root, string id)
+        {
+            string next = root.TryGetProperty("next", out var n) ? n.GetString() : null;
+            RaiseOnUi(() => _bridge.Reply(id, new { current = SwapStartupLayout?.Invoke(next ?? "") ?? "" }));
+        }
+
+        /// <summary>
+        /// Set by the host: brings the page's app window of this key to the front ('raiseAppWindow': something opened
+        /// from outside is shown in a window other than the one the host raised).
+        /// </summary>
+        public Action<string> RaiseAppWindow { get; set; }
+
+        private void HandleRaiseAppWindow(JsonElement root, string id)
+        {
+            string key = root.TryGetProperty("windowKey", out var k) ? k.GetString() : null;
+            RaiseOnUi(() => { RaiseAppWindow?.Invoke(key ?? ""); _bridge.Reply(id, new { ok = true }); });
+        }
+
         private void HandleCaptionAreas(string id)
         {
             List<object> areas;

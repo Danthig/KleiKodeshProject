@@ -8,6 +8,8 @@ import TopProgressBar from '@/components/TopProgressBar.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import IconHebrewBooks from '@/components/IconHebrewBooks.vue'
 import { useLocalFileStore } from '@/stores/localFileStore'
+import { useSettingsStore } from '@/stores/settingsStore'
+import { isSameOrUnder } from '@/features/user-space/folderSearchScope'
 import DocumentCommentaryShell from '@/features/book-view/commentary/DocumentCommentaryShell.vue'
 // After PdfReaderView (and so pdf_viewer.css): the viewer in the app's theme and page filter.
 import './pdfReaderTheme.css'
@@ -22,6 +24,20 @@ const paneNavigation = usePaneNavigation()
 const url = computed(() => paneNavigation.activeTab.localFileVirtualUrl ?? null)
 const tabStore = useTabStore()
 const localFileStore = useLocalFileStore()
+const settings = useSettingsStore()
+
+/** The file on disk of the HebrewBooks book shown (the reader's HebrewBooks folder, else the app's cache). */
+const hebrewBookPath = computed(() => (paneNavigation.activeTab.localFileHbBookId ? (paneNavigation.activeTab.localFileHbPath ?? null) : null))
+/**
+ * The file Save writes into: the tab's own, or the book's in the reader's HebrewBooks folder. Never the app's cache
+ * (HebrewBooksDownloader.EvictCache deletes from it: what was saved there would be lost): there Save asks where.
+ */
+const savePath = computed(() => {
+  const own = paneNavigation.activeTab.localFilePath
+  if (own) return own
+  const folder = settings.hebrewBooksLocalFolder
+  return hebrewBookPath.value && folder && isSameOrUnder(hebrewBookPath.value, folder) ? hebrewBookPath.value : null
+})
 
 // ── Commentary panels around the PDF (DocumentCommentaryShell) ───────────────
 const pdfView = shallowRef<InstanceType<typeof PdfReaderView> | null>(null)
@@ -72,15 +88,17 @@ watch(
   { immediate: true },
 )
 
-// One-shot page jump (tab.pdfInitialPage, set when an indexed folder search's PDF hit is opened): taken off the tab
-// as the outline target is, so a reload opens at the saved reading place.
+// One-shot page jump (tab.pdfInitialPage, set when an indexed folder search's PDF hit or a link to a page is opened):
+// taken off the tab as the outline target is, so a reload opens at the saved reading place. The file on screen
+// already (a link to it): the view goes there.
 const initialPage = ref<number | null>(null)
 watch(
   () => [paneNavigation.activeTab.id, url.value, paneNavigation.activeTab.pdfInitialPage] as const,
   ([tabId, fileUrl, page], previous) => {
     if (previous && (previous[0] !== tabId || previous[1] !== fileUrl)) initialPage.value = null
     if (!fileUrl || !page) return
-    initialPage.value = page
+    const onScreen = previous?.[0] === tabId && previous[1] === fileUrl
+    if (!onScreen || !pdfView.value?.showPage(page)) initialPage.value = page
     tabStore.updateTabWithoutHistory(tabId, { pdfInitialPage: undefined })
   },
   { immediate: true },
@@ -172,7 +190,8 @@ useIntervalFn(() => {
     :tab-id="paneNavigation.activeTab.id"
     :file-name="paneNavigation.activeTab.localFileName ?? null"
     :file-path="paneNavigation.activeTab.localFilePath ?? null"
-    :search-path="paneNavigation.activeTab.localFileHbBookId ? (paneNavigation.activeTab.localFileHbPath ?? null) : null"
+    :search-path="hebrewBookPath"
+    :save-path="savePath"
     :outline-target="outlineTarget"
     :initial-page="initialPage"
     :initial-search="initialSearch"

@@ -18,9 +18,11 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useBookViewStore } from '@/stores/bookViewStore'
 import { useTabStore } from '@/stores/tabStore'
 import { ownLibraryOffer } from '@/webview-host/ownLibraryOffer'
+import { pdfCompressRun } from '@/features/pdf-reader/compress/pdfCompressRun'
 import { overlayWindowKey } from './overlayWindow'
 
 // First run only: its code loads when it shows, not with every start.
+const PdfCompressStatus = defineAsyncComponent(() => import('@/features/pdf-reader/compress/PdfCompressStatus.vue'))
 const SetupWizard = defineAsyncComponent(() => import('@/features/settings/SetupWizard.vue'))
 
 const { t } = useI18n()
@@ -55,40 +57,29 @@ const isFocusWindow = computed(() => overlayKey.value === windowKey)
 // (quit) or a tab with no window shows in the focused one. Exactly one window shows it.
 const pdfClosePending = computed(() => bookViewStore.pdfClosePending)
 const closePromptKey = computed(() => {
-  const tabId = pdfClosePending.value?.tabId
+  const { tabIds = [] } = pdfClosePending.value ?? {}, tabId = tabIds.length === 1 ? tabIds[0] : null
   const key = tabId ? (tabStore.tabs.find((tab) => tab.id === tabId)?.windowKey ?? '') : ''
   return tabId && visibleKeys.value.includes(key) ? key : focusKey.value
 })
+const longWait = computed(() => bookViewStore.longWaitShown)
 const showClosePrompt = computed(() => !!pdfClosePending.value && closePromptKey.value === windowKey)
+
+// A compression run is shown in the window it was started in; that one closed: in the focused one.
+const compressKey = computed(() => visibleKeys.value.includes(pdfCompressRun.windowKey.value) ? pdfCompressRun.windowKey.value : focusKey.value)
+const showCompress = computed(() => pdfCompressRun.isShown.value && compressKey.value === windowKey)
 
 const pdfCloseDesc = computed(() => {
   // Each document on a line of its own, then the one-sentence warning.
   const titles = (pdfClosePending.value?.tabTitles ?? []).filter(Boolean)
   return [...titles.map((title) => `• ${title}`), t('app.unsavedDesc')].join('\n')
 })
-
-// Save from the unsaved-changes dialog: the tab's PDF viewer (a dirty one is mounted) or
-// its held .docx edits. Saved: the close /
-// navigation goes on; not saved (cancelled Save As, failed write): the tab stays as it is.
-const pdfSaveBusy = ref(false)
-
-async function pdfCloseSave() {
-  if (pdfSaveBusy.value) return
-  const pending = bookViewStore.takePdfClosePending()
-  if (!pending?.tabId) return
-  pdfSaveBusy.value = true
-  try {
-    if (await bookViewStore.saveUnsaved(pending.tabId)) pending.proceed()
-  } finally {
-    pdfSaveBusy.value = false
-  }
-}
 </script>
 
 <template>
   <!-- The pinned date bar is the WINDOW's status bar: in the flow, after the shell. -->
   <HomePageDateBar v-if="settingsStore.dateBarPinned" status-bar class="window-status-bar" />
   <ClockWidget v-if="showClock" />
+  <PdfCompressStatus v-if="showCompress" />
   <template v-if="isFocusWindow">
     <SetupWizard v-if="!setupDone || !termsAccepted" />
     <ServiceUnavailableBanner />
@@ -102,20 +93,65 @@ async function pdfCloseSave() {
       @cancel="ownLibraryOffer.answer(false)"
     />
   </template>
+  <!-- Enter keeps the work, as in the question below (VS Code's own answers Terminate) -->
   <ConfirmDialog
-    v-if="showClosePrompt && pdfClosePending"
+    v-if="showClosePrompt && pdfClosePending?.isReplaceRunning"
+    :title="t('app.replaceRunningTitle')"
+    :desc="t('app.replaceRunningDesc')"
+    :confirm-label="t('app.replaceRunningStop')"
+    enter-action="cancel"
+    take-focus
+    @confirm="bookViewStore.resolvePdfCloseConfirm(true)"
+    @cancel="bookViewStore.resolvePdfCloseConfirm(false)"
+  />
+  <ConfirmDialog
+    v-else-if="showClosePrompt && pdfClosePending"
     :title="t('app.unsavedTitle')"
     :desc="pdfCloseDesc"
     :confirm-label="t('app.closeWithoutSaving')"
-    :extra-label="pdfClosePending.tabId ? t('app.save') : undefined"
+    :extra-label="t(pdfClosePending.tabTitles.length > 1 ? 'app.saveAll' : 'app.save')"
     enter-action="extra"
+    extra-first
+    take-focus
     @confirm="bookViewStore.resolvePdfCloseConfirm(true)"
     @cancel="bookViewStore.resolvePdfCloseConfirm(false)"
-    @extra="pdfCloseSave"
+    @extra="bookViewStore.savePdfClosePending()"
   />
+  <!-- The app quits, and what it waits for takes long (unsavedQuitGuard.ts). -->
+  <ConfirmDialog
+    v-if="longWait && !longWait.isBeside && focusKey === windowKey"
+    :title="t(longWait.title === 'saving' ? 'app.savingLong' : 'app.revertingLong')"
+    no-confirm
+    enter-action="cancel"
+    take-focus
+    @cancel="longWait.stop()"
+  />
+  <div v-if="longWait?.isBeside && focusKey === windowKey" class="long-wait-strip" role="status">
+    <span>{{ t(longWait.title === 'saving' ? 'app.savingLong' : 'app.revertingLong') }}</span>
+    <button class="dlg-btn" @click="longWait.stop()">{{ t('components.cancel') }}</button>
+  </div>
 </template>
 
 <style scoped>
+/* Over a dialog's backdrop too (DialogShell.vue: 9999), at the window's foot, where it covers no question. */
+.long-wait-strip {
+  position: fixed;
+  inset-inline: 0;
+  bottom: 12px;
+  z-index: 10001;
+  width: fit-content;
+  max-width: calc(100vw - 24px);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 12px;
+}
 .window-status-bar {
   flex-shrink: 0;
 }

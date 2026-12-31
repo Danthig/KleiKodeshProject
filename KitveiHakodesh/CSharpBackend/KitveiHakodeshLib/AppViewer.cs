@@ -181,10 +181,11 @@ namespace KitveiHakodeshLib
         // Installs, repairs or starts the service when it is not there (see the launcher).
         private KitveiHakodeshLib.Service.KitveiHakodeshServiceLauncher _serviceLauncher;
         private LocalFileHandler _localFile;
+        private FileExplorerHandler _fileExplorer;
         private HebrewBooksHandler _hb;
         private KitveiHakodeshLib.WebSites.WebSitesFrameHeaderStripper _webSites;
         private string _dbInjectionScriptId;
-        // The one-shot script carrying the launch files' open events (InjectStartupOpenEventsAsync).
+        // The one-shot script carrying the launch files' open events and workspace (InjectStartupOpenEventsAsync).
         private string _startupEventsScriptId;
 
         // File paths queued before the Vue app has finished mounting.
@@ -203,6 +204,10 @@ namespace KitveiHakodeshLib
         private DailyLearningLink _pendingDailyLearning;
         // A taskbar jump list item (a home page history entry) waiting for 'appReady'; only the last is kept.
         private RecentLocationLink _pendingRecentLocation;
+        // A PDF to open at a page, waiting for 'appReady'; only the last is kept.
+        private PdfLink _pendingPdf;
+        // A taskbar jump list workspace waiting for the page's start script or, later, 'appReady'; only the last is kept.
+        private WorkspaceLink _pendingWorkspace;
         // A "--calendar" launch (the installer's calendar shortcut) waiting for 'appReady'.
         private bool _pendingCalendarWindow;
         // True once Vue has sent 'appReady' — prevents re-queueing after first mount.
@@ -427,14 +432,20 @@ namespace KitveiHakodeshLib
         /// after all. NoAnswer: the page did not respond or is gone - the caller asks natively.
         /// No clock ever decides to close: the wait only decides when to ask the user instead.
         /// </summary>
-        private async Task<QuitAnswer> PageAskedAboutUnsavedPdfAsync()
+        private Task<QuitAnswer> PageAskedAboutUnsavedPdfAsync() => PageAskedAsync(_webView, "__khsAskUnsavedBeforeQuit");
+
+        /// <summary>The same for one window the page shows, asked by its own function (a popup: '__khsAskBeforeClose').</summary>
+        private async Task<QuitAnswer> PageAskedAsync(WebView2 view, string pageFunction)
         {
-            if (_pageGone || IsDisposed || _webView.IsDisposed || _webView.CoreWebView2 == null) return QuitAnswer.NoAnswer;
+            if (_pageGone || IsDisposed || view.IsDisposed || view.CoreWebView2 == null) return QuitAnswer.NoAnswer;
             try
             {
-                Task<string> script = _webView.CoreWebView2.ExecuteScriptAsync(
-                    "typeof window.__khsAskUnsavedBeforeQuit==='function'?window.__khsAskUnsavedBeforeQuit():'none'");
-                Task first = await Task.WhenAny(script, Task.Delay(3000));
+                // A page that wakes up after the time no longer asks: the host did by then.
+                const int answerMs = 3000;
+                long until = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + answerMs;
+                Task<string> script = view.CoreWebView2.ExecuteScriptAsync(
+                    "Date.now()<" + until + "&&typeof window." + pageFunction + "==='function'?window." + pageFunction + "():'none'");
+                Task first = await Task.WhenAny(script, Task.Delay(answerMs));
                 if (first != script || script.Status != TaskStatus.RanToCompletion) return QuitAnswer.NoAnswer;
                 string result = script.Result;
                 if (result == "\"asked\"") return QuitAnswer.PageAsked;
@@ -605,6 +616,27 @@ namespace KitveiHakodeshLib
         }
 
         /// <summary>
+        /// Opens a PDF at a page (see <see cref="PdfLink"/>): in the tab that shows the file already, else in a new
+        /// one (the page's localFileStore). Queued until 'appReady' like <see cref="OpenBookFromHost"/>.
+        /// </summary>
+        public void OpenPdfFromHost(PdfLink link)
+        {
+            if (link == null) return;
+            if (!_appReady)
+                _pendingPdf = link;
+            else
+                PushOpenPdf(link);
+        }
+
+        private void PushOpenPdf(PdfLink link)
+        {
+            if (!System.IO.File.Exists(link.FilePath))
+                _bridge.PushEvent(new { @event = "localFileError", message = HostText.FileNotFound + ": " + link.FilePath, filePath = link.FilePath });
+            else
+                _bridge.PushEvent(new { @event = "hostOpenPdf", filePath = link.FilePath, page = link.Page });
+        }
+
+        /// <summary>
         /// Opens one home page history entry (a taskbar jump list item, see <see cref="TaskbarJumpList"/>);
         /// the page opens it as a click on its home card does. Queued until 'appReady' like
         /// <see cref="OpenBookFromHost"/>.
@@ -621,6 +653,25 @@ namespace KitveiHakodeshLib
         private void PushOpenRecentLocation(RecentLocationLink link)
         {
             _bridge.PushEvent(new { @event = "hostOpenRecentLocation", id = link.LocationId });
+        }
+
+        /// <summary>
+        /// Switches to a workspace (a taskbar jump list task, see <see cref="TaskbarJumpList"/>) as a
+        /// click in the page's workspaces menu does. On a cold start the page starts in it
+        /// (InjectStartupOpenEventsAsync); one that comes while the page loads waits for 'appReady'.
+        /// </summary>
+        public void SwitchWorkspaceFromHost(WorkspaceLink link)
+        {
+            if (link == null) return;
+            if (!_appReady)
+                _pendingWorkspace = link;
+            else
+                PushSwitchWorkspace(link);
+        }
+
+        private void PushSwitchWorkspace(WorkspaceLink link)
+        {
+            _bridge.PushEvent(new { @event = "hostSwitchWorkspace", id = link.WorkspaceId });
         }
 
         private void PushOpenDailyLearning(DailyLearningLink link)
@@ -648,6 +699,9 @@ namespace KitveiHakodeshLib
                 title = link.Title,      // Otzaria book:// / inline-link: the book's title (null when by id)
                 headings = link.Headings, // book://title#heading: a TOC path to open at (null when absent)
                 index = link.Index,      // positional line index (null when absent)
+                from = link.From,        // this app's links to exact text: from here in line index...
+                endIndex = link.EndIndex, // ...to line endIndex (null = the same line)
+                to = link.To,            // ...up to here (null when absent)
                 lineId = link.LineId,    // Zayit DB line row-id (null otherwise)
                 otherLibrary = link.OtherLibrary, // Otzaria ?source=user|db: - not a book of this library
                 mark = link.Mark,        // highlight the whole line
@@ -700,13 +754,13 @@ namespace KitveiHakodeshLib
                 if (_webView.CoreWebView2 != null)
                     _webView.CoreWebView2.MemoryUsageTargetLevel =
                         CoreWebView2MemoryUsageTargetLevel.Normal;
-                // Its FIRST show after the page loaded (Word pane on a cold start) gets focus:
-                // FocusWebContent on NavigationCompleted skipped it while hidden. Only once, or
+                // Its FIRST show after the page loaded gets focus:
+                // FocusLoadedContent on NavigationCompleted skipped it while hidden. Only once, or
                 // every pane re-show would take the keyboard from the document.
                 if (!_focusedOnFirstShow && _webView.CoreWebView2 != null)
                 {
                     _focusedOnFirstShow = true;
-                    FocusWebContent();
+                    FocusLoadedContent();
                 }
                 return;
             }
@@ -1026,9 +1080,9 @@ namespace KitveiHakodeshLib
             // Remove this line (or set to true) during development if needed.
             //settings.AreDevToolsEnabled = false;
 
-            // Disable browser-specific accelerator keys (Ctrl+F, Ctrl+P, Ctrl+R, F5,
-            // F12, etc.). The app intercepts the keys it needs (Ctrl+F, Ctrl+W, etc.)
-            // via its own keyboard handling; the browser defaults would interfere.
+            // The browser's accelerator keys (Ctrl+F, Ctrl+P, Ctrl+R, F5, F12...) stay ON: the line
+            // below is off. The page gets each key first and cancels the ones the app uses
+            // (useAppTitleBarShortcuts.ts; measured by browser-keys-check.yml).
             //settings.AreBrowserAcceleratorKeysEnabled = false;
 
             // Show a blank page on navigation failure instead of the browser's styled
@@ -1100,6 +1154,7 @@ namespace KitveiHakodeshLib
             });
 
             _localFile = new LocalFileHandler(_bridge, _webView);
+            _fileExplorer = new FileExplorerHandler(_bridge);
             _hb = new HebrewBooksHandler(_bridge, _webView, this);
             await InjectStartupOpenEventsAsync();
 
@@ -1136,6 +1191,7 @@ namespace KitveiHakodeshLib
         /// never renders ahead of it. A one-shot script - HandleAppReady removes it, so a later
         /// reload does not open the files again. A file this cannot prepare stays queued for
         /// the normal open on 'appReady', which reports the error.
+        /// The workspace the host was launched with goes the same way, so the page starts in it.
         /// </summary>
         private async Task InjectStartupOpenEventsAsync()
         {
@@ -1147,9 +1203,17 @@ namespace KitveiHakodeshLib
                 events.Add(openEvent);
                 _pendingFilePaths.RemoveAt(i);
             }
-            if (events.Count == 0) return;
+            string script = "";
+            if (events.Count > 0)
+                script += "window.__webviewStartupEvents=" + KitveiHakodeshLib.Bridge.JsonPayloadWriter.ToJson(events) + ";";
+            if (_pendingWorkspace != null)
+            {
+                script += "window.__khsStartWorkspace=" + KitveiHakodeshLib.Bridge.JsonPayloadWriter.ToJson(_pendingWorkspace.WorkspaceId) + ";";
+                _pendingWorkspace = null;
+            }
+            if (script.Length == 0) return;
             _startupEventsScriptId = await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                "if(window===window.top)window.__webviewStartupEvents=" + KitveiHakodeshLib.Bridge.JsonPayloadWriter.ToJson(events) + ";");
+                "if(window===window.top){" + script + "}");
         }
 
         /// <summary>

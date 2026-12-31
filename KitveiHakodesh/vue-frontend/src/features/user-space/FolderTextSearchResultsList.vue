@@ -8,7 +8,7 @@ import { censorDivineNames } from '@/utils/censorDivineNames'
 import { teamimFontStyle } from '@/utils/teamimFont'
 import SearchResultRow from '@/features/full-text-search/SearchResultRow.vue'
 import { wantsNewTab } from '@/composables/useOpenInNewTab'
-import FullTextSearchSnippet from '@/features/full-text-search/FullTextSearchSnippet.vue'
+import FullTextSearchSnippet, { shownSnippetHtml } from '@/features/full-text-search/FullTextSearchSnippet.vue'
 import { highlightFastDocViewSearchMatches } from '@/features/fast-doc-view/fastDocViewSearchHighlight'
 import { useLocalPathDisplayStore } from '@/stores/localPathDisplayStore'
 import { logError } from '@/utils/errorLog'
@@ -23,11 +23,19 @@ import { createTocPaths } from './pdfTocPaths'
 import { useFolderFilePreview } from './useFolderFilePreview'
 import FullTextSearchResultPreview from '@/features/full-text-search/FullTextSearchResultPreview.vue'
 import { useI18n } from 'vue-i18n'
+import FullTextSearchBookInfo from '@/features/full-text-search/FullTextSearchBookInfo.vue'
+import { bookLibraryOf, bookTitleOf, tocPathOf } from '@/features/full-text-search/fullTextSearchReferences'
+import { ensureSnippets, snippetHtmlOf } from '@/features/full-text-search/fullTextSearchSnippets'
+import type { FullTextSearchResult } from '@/features/full-text-search/fullTextSearchTypes'
+import { sourceBookOf } from '@/features/full-text-search/noteIds'
+import { useFullTextSearchPreview } from '@/features/full-text-search/useFullTextSearchPreview'
+import { bookCategoryPath } from '@/stores/bookSummaries'
 
 /**
  * The folder search's results, drawn like the library search's list (FullTextSearchResultsList): a windowed
  * list (only the rows on screen exist) with ONE ROW PER HIT - every hit paragraph and note of every file,
- * each with its file as the header and the text around the hit as a justified snippet.
+ * each with its file as the header and the text around the hit as a justified snippet. A catalog folder's hit (`bookHitOf`) is
+ * drawn from the library search's own parts: its book and TOC path, its line's snippet, its preview.
  *
  * The rows are not objects: the hits are packed chunks (folderSearchResults.ts) and a row's text is decoded from its chunk
  * when the scroller asks for the window (`ensureRows`), together with the chunks the reader is scrolling toward.
@@ -50,6 +58,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   open: [path: string, blockIndex: number, isNote: boolean, isPdfPage: boolean, openInNewTab: boolean]
   saveScroll: [pos: { scrollIndex: number; scrollOffset: number }]
+  /** A catalog book's hit was opened. */
+  openBook: [hit: FullTextSearchResult, openInNewTab: boolean]
   /** The reader asks for the search again, from a row whose file (`path`) changed since. */
   searchAgain: [path: string]
 }>()
@@ -85,6 +95,7 @@ const askedPaths = new Set<string>()
 function askNames(first: number, last: number) {
   const names: { path: string; isFolder: boolean }[] = []
   for (let row = first; row <= last; row++) {
+    if (props.results.bookHitOf(row)) continue
     const path = props.results.pathOf(row)
     if (askedPaths.has(path)) continue
     askedPaths.add(path)
@@ -101,6 +112,15 @@ function askNames(first: number, last: number) {
 let lastStart = 0
 /** This list's TOC paths (cleared with its rows). */
 const toc = createTocPaths()
+/** The catalog hits among `[start, end)`. */
+function bookHits(start: number, end: number): FullTextSearchResult[] {
+  const hits: FullTextSearchResult[] = []
+  for (let row = Math.max(0, start); row < Math.min(end, rowCount.value); row++) {
+    const hit = props.results.bookHitOf(row)
+    if (hit) hits.push(hit)
+  }
+  return hits
+}
 /**
  * The scroller asks for rows before it shows them (the library list's model): the chunks they touch are decoded now, so the
  * rows mount with their text, and the chunks ahead in the scroll direction are decoded with them.
@@ -112,6 +132,8 @@ async function ensureRows(start: number, end: number): Promise<void> {
   props.results.prepare(start, last + 1, CHUNKS_AHEAD, forward ? 1 : -1)
   lastStart = start
   askNames(start, last)
+  // a DT search's hits: their pages come one by one, nothing waits on them
+  props.results.wantPages(start, last + 1, onDtPage)
   // an indexed search's rows come without their text: the window's first (the rows mount with them), then the next rows'.
   // FAST: a PDF row shown as its page strip needs no snippet - its place (page + the index's matched word positions) is enough,
   // the service boxes those words as it draws. A PDF snippet costs the page's text (~0.1 s a page, under the same PDFium lock
@@ -120,8 +142,10 @@ async function ensureRows(start: number, end: number): Promise<void> {
   // their places (no text), with the window's other rows' snippets
   const pages = props.results.loadPdfPlaces(start, last + 1, stripOnly)
     .catch((e) => { logError('folder search: pages of the PDF rows shown', e); return false })
+  const books = bookHits(start, last + 1)
+  const bookLines = books.length ? ensureSnippets(books).catch((e) => logError('folder search: the lines of the catalog rows shown', e)) : undefined
   try {
-    const [gotPages, gotSnippets] = await Promise.all([pages, props.results.loadSnippets(start, last + 1, stripOnly)])
+    const [gotPages, gotSnippets] = await Promise.all([pages, props.results.loadSnippets(start, last + 1, stripOnly), bookLines])
     if (gotPages || gotSnippets) snippetsVersion.value++
     askTocPaths(start, last + 1)
     // rows the index had no place for (their line is gone) need their snippet after all
@@ -130,10 +154,20 @@ async function ensureRows(start: number, end: number): Promise<void> {
     logError('folder search: snippets of the rows shown', e)
   }
   const ahead = forward ? [last + 1, last + 1 + SNIPPET_ROWS_AHEAD] : [Math.max(0, start - SNIPPET_ROWS_AHEAD), start]
+  const nextBooks = bookHits(ahead[0]!, ahead[1]!)
+  if (nextBooks.length) ensureSnippets(nextBooks, { lookahead: true }).catch(() => { /* asked again when they are shown */ })
   void props.results.loadPdfPlaces(ahead[0]!, ahead[1]!, stripOnly)
     .then(async (gotPlaces) => (await props.results.loadSnippets(ahead[0]!, ahead[1]!, stripOnly)) || gotPlaces)
     .then((got) => { if (got) snippetsVersion.value++ })
     .catch((e) => logError('folder search: snippets of the next rows', e))
+}
+
+/** A DT hit's page came: its row draws it, and its header asks for the TOC over it. */
+function onDtPage(global: number) {
+  snippetsVersion.value++
+  for (let row = lastStart; row < rowCount.value && row < lastStart + 100; row++) {
+    if (props.results.globalRow(row) === global) { askTocPaths(row, row + 1); return }
+  }
 }
 
 /** The TOC paths of the rows among `[start, end)` - the window on screen only, never the rows ahead - whose places are known: a
@@ -161,7 +195,24 @@ function headerPath(index: number): string {
 
 /** The eye button of a non-PDF row: the library's live preview over the file's blocks, around the hit's. */
 const filePreview = useFolderFilePreview()
-watch(() => props.generation, () => { filePreview.clearPreviews(); toc.clear(); pageTop.value = null })
+const bookPreview = useFullTextSearchPreview()
+const renderBookHtml = (html: string) => censorDivineNames(html, settingsStore.censorOptions)
+function toggleBookPreview(index: number, hit: FullTextSearchResult) {
+  if (isCollapsed(index)) {
+    flipRow(index)
+    if (bookPreview.previewOf(hit)) return
+  }
+  void bookPreview.togglePreview(hit)
+}
+/** A catalog hit's citation: its book and TOC path. */
+function bookReference(hit: FullTextSearchResult): string {
+  return resultReference(bookTitleOf(hit), tocPathOf(hit) ?? '')
+}
+function bookTooltip(hit: FullTextSearchResult): string {
+  const library = bookLibraryOf(hit)
+  return library ? `${bookReference(hit)}\n${library}` : bookReference(hit)
+}
+watch(() => props.generation, () => { bookPreview.clearPreviews(); filePreview.clearPreviews(); toc.clear(); pageTop.value = null })
 function fileTarget(index: number) {
   // the words a query language matched in this hit (null: a plain word, marked by the typed text)
   const matched = props.results.markedWordsOf(index)
@@ -270,12 +321,33 @@ function openPreview(index: number) {
   preview.value = { path, page: props.results.blockOf(index), words: wordsToBox(index), positions: props.results.pdfPositionsOf(index), title: fileName(path) }
 }
 
+/** The DT hit (global row) that opens once its page comes. */
+let openingRow: number | null = null
 async function openRow(index: number, openInNewTab = false) {
   if (index >= rowCount.value) return
   shell.value?.setActive(index)
+  const book = props.results.bookHitOf(index)
+  if (book) { emit('openBook', book, openInNewTab); return }
   // a pending PDF row whose page is known opens there at once (no wait for its snippet behind the strips' PDFium lock)
   if (props.results.isPending(index) && isPdfRow(index) && props.results.blockOf(index) > 0) {
     emit('open', props.results.pathOf(index), props.results.blockOf(index), false, true, openInNewTab)
+    return
+  }
+  // a DT hit opens at its page, asked for now when it is not known yet; the rows may be others by the time it comes
+  if (props.results.isPageAskedApart(index)) {
+    const path = props.results.pathOf(index)
+    const mine = props.results.globalRow(index)
+    if (openingRow === mine) return
+    // a new tab opens beside whatever else opens
+    const isWanted = () => openInNewTab || openingRow === mine
+    openingRow = mine
+    try {
+      const page = await props.results.loadPage(index)
+      // another row was clicked meanwhile: that one opens
+      if (page !== null && isWanted()) emit('open', path, page, false, true, openInNewTab)
+    } finally {
+      if (openingRow === mine) openingRow = null
+    }
     return
   }
   // another pending row knows its place only once its snippet came
@@ -295,8 +367,15 @@ async function openRow(index: number, openInNewTab = false) {
 /** The scrollbar tooltip's label for a row. */
 function labelAt(index: number): { bookTitle: string; path: string } {
   if (index >= rowCount.value) return { bookTitle: '', path: '' }
+  const book = props.results.bookHitOf(index)
+  if (book) return { bookTitle: `${(index + 1).toLocaleString()}. ${bookTitleOf(book)}`, path: tocPathOf(book) ?? '' }
   const path = props.results.pathOf(index)
   return { bookTitle: `${(index + 1).toLocaleString()}. ${fileName(path)}`, path: folderText(path) }
+}
+/** The scrollbar label of a catalog row that is not drawn: its title and path are read now. */
+async function requestLabelAt(index: number): Promise<void> {
+  const hits = bookHits(index, index + 1)
+  if (hits.length) await ensureSnippets(hits).catch(() => { /* the label shows what there is */ })
 }
 /** A selection over several rows copies each hit with its file reference, like the library list. */
 function buildCopyHtml(range: { firstRowIndex: number; lastRowIndex: number } | null): string | null {
@@ -307,8 +386,11 @@ function buildCopyHtml(range: { firstRowIndex: number; lastRowIndex: number } | 
   return buildSelectedResultsHtml(
     Array.from({ length: last + 1 }, (_, row) => row),
     range,
-    (row) => hitHtml(row) || escapeHtml(headerPath(row)),
-    (row) => resultReference(fileName(props.results.pathOf(row)), folderText(props.results.pathOf(row))),
+    (row) => {
+      const book = props.results.bookHitOf(row)
+      return book ? shownSnippetHtml(renderBookHtml(snippetHtmlOf(book) ?? '')) : hitHtml(row) || escapeHtml(headerPath(row))
+    },
+    (row) => bookHits(row, row + 1).map(bookReference)[0] ?? resultReference(fileName(props.results.pathOf(row)), folderText(props.results.pathOf(row))),
     settingsStore.copyCleanFlags,
   )
 }
@@ -401,13 +483,49 @@ function markedHtml(row: number): string {
       :initial-offset-px="scrollerStart.offsetPx"
       :zoom="zoom"
       :label-at="labelAt"
+      :request-label-at="requestLabelAt"
       :build-copy-html="buildCopyHtml"
       @activate="openRow"
       @opened="onScrollerOpened"
     >
       <template #row="{ index, focused }">
+        <template v-if="index < rowCount && results.bookHitOf(index)">
+          <SearchResultRow
+            v-for="hit in [results.bookHitOf(index)!]"
+            :key="hit.lineId"
+            :title="bookTitleOf(hit)"
+            :path="tocPathOf(hit) ?? ''"
+            :tooltip="bookTooltip(hit)"
+            :subtitle="bookCategoryPath(sourceBookOf(hit.bookId)).join(' › ')"
+            :focused="focused"
+            :collapsed="isCollapsed(index)"
+            @open="openRow(index, wantsNewTab($event))"
+            @toggle-collapsed="flipRow(index)"
+          >
+            <template #actions>
+              <button
+                class="row-mode-btn"
+                :title="bookPreview.previewOf(hit) ? $t('fullTextSearch.list.closePreview') : $t('fullTextSearch.list.showMore')"
+                @click.stop="toggleBookPreview(index, hit)"
+              >
+                <IconDismiss24Regular v-if="bookPreview.previewOf(hit)" />
+                <IconEye24Regular v-else />
+              </button>
+              <FullTextSearchBookInfo :book-id="sourceBookOf(hit.bookId)" />
+            </template>
+            <FullTextSearchResultPreview
+              v-if="bookPreview.previewOf(hit)"
+              :state="bookPreview.previewOf(hit)!"
+              :render-html="renderBookHtml"
+              :load-above="() => bookPreview.loadAbove(hit)"
+              :load-below="() => bookPreview.loadBelow(hit)"
+              :reseed="() => bookPreview.reseedPreview(hit)"
+            />
+            <FullTextSearchSnippet v-else :style="teamimFontStyle(snippetHtmlOf(hit) ?? '')" :html="renderBookHtml(snippetHtmlOf(hit) ?? '')" />
+          </SearchResultRow>
+        </template>
         <SearchResultRow
-          v-if="index < rowCount && snippetsVersion >= 0"
+          v-else-if="index < rowCount && snippetsVersion >= 0"
           :title="fileName(results.pathOf(index))"
           :path="headerPath(index)"
           :subtitle="folderText(results.pathOf(index))"
@@ -448,6 +566,7 @@ function markedHtml(row: number): string {
                 <IconEye24Regular />
               </button>
               <button
+                v-if="!results.isPageAskedApart(index)"
                 class="row-mode-btn row-mode-btn--next"
                 :title="showsText(index) ? $t('userSpace.folderSearchShowPage') : $t('userSpace.folderSearchShowText')"
                 @click.stop="toggleText(index)"
@@ -485,7 +604,7 @@ function markedHtml(row: number): string {
             :center="results.pdfCenterOf(index)"
             :words="wordsToBox(index)"
             :positions="results.pdfPositionsOf(index)"
-            :failed="!results.isPending(index) && !results.isPdfPage(index)"
+            :failed="!results.isPending(index) && (!results.isPdfPage(index) || results.pdfPlaceMissing(index))"
             :scale="stripScale"
             @broken="onStripBroken(index)"
           >

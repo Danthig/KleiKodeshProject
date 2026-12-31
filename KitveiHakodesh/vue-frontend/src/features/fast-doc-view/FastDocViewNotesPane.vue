@@ -103,7 +103,7 @@ function referenceTitle(note: FastDocViewIndexedNote, t: (key: string) => string
   return note.kind === 'endnote' ? t('fastDocView.goToEndnoteReference') : t('fastDocView.goToFootnoteReference')
 }
 function bodyHtml(note: FastDocViewIndexedNote, title: string): string {
-  // the book view's clean-text (Ctrl+D), as on its commentary
+  // the book view's clean-text (Ctrl+Shift+D), as on its commentary
   const cleaned = fastDocViewDisplayHtml(note.html).replace(NOTE_MARK, `${NOTE_MARK} role="button" tabindex="0" title="${title}"`)
   // The notes search's matches, as the text's search marks its blocks (FastDocViewPage blockHtml);
   // the picture sources last (never searched).
@@ -145,7 +145,7 @@ export function fastDocViewNoteKey(kind: string, number: number, label: string):
     <div v-else class="notes-body">
       <WindowedScroller
         :ref="onScrollerMounted"
-        class="notes-scroller"
+        class="notes-scroller reading-scroller"
         :count="noteCount"
         :initial-index="landIndex ?? followIndex ?? 0"
         :ensure-rows="ensureNotes"

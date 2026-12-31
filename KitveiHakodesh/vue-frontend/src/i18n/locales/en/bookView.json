@@ -36,6 +36,10 @@
     "nextCommentary": "Next commentary",
     "nextSection": "Next section",
     "noneForLine": "No commentaries for this line",
+    "noneForBook": "This book has no commentaries",
+    "single": "One commentary as a whole book",
+    "singleOn": "Now showing: all commentaries\nClick for a single book",
+    "singleOff": "Now showing: single book\nClick for all commentaries",
     "openThisBook": "Open this book",
     "openBookHint": "Double-click or Ctrl+click (or long-press on touch) to open the book",
     "openBookHintNewTab": "Double-click or Ctrl+click (or long-press on touch) to open the book in a new tab",
@@ -77,6 +81,8 @@
     "options": "Copy options",
     "quote": "Add quotation marks",
     "searchTabTitle": "Search: {query}",
+    "setDefault": "Set as default",
+    "setDefaultHint": "The ticked options apply to every copy",
     "sourceEnd": "Copy with source at end",
     "sourceStart": "Copy with source at start",
     "stripModernPunctuation": "Remove modern punctuation",
@@ -107,6 +113,7 @@
     "recommended": "Recommended",
     "addFileShort": "From computer",
     "addHebrewBooksShort": "From HebrewBooks",
+    "openScan": "Open: {title}",
     "openIn": "Open:",
     "openInHint": "Where a scanned edition opens. Ctrl+click opens it in a new tab.",
     "openMode": {
@@ -388,7 +395,6 @@
   "otzariaNotesMoved": "{count} notes moved to Otzaria",
   "otzariaNotesMoveFailed": "Moving the notes to Otzaria failed; the notes stayed here",
   "reports": {
-    "title": "Your reports",
     "total": "Reports you sent in total: {count}",
     "pendingTab": "Saved ({count})",
     "sentTab": "Sent ({count})",
@@ -413,6 +419,10 @@
     "commentators": "Commentaries on this paragraph",
     "links": "Links",
     "showAll": "Show all in panel",
-    "loading": "Loading…"
+    "loading": "Loading…",
+    "openSource": "Open the source",
+    "openSourceOf": "Open source: {title}",
+    "moreCommentaries": "Open more commentaries",
+    "noMore": "No more commentaries"
   }
 }

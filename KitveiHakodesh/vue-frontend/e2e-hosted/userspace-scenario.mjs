@@ -4,7 +4,7 @@
  * --userspace: a FAT32 VHD as a removable drive. Its folder is added to the user-space catalog through the page's
  * "add a folder from this computer" button, then the drive is detached (greyed "not connected" root, files hidden),
  * attached again (files back), given another letter (paths follow) and detached again (remove works). The same folder
- * is then added to the user-space FTS only (index management tab): searchable while connected, "not connected" in
+ * is then added in the user-space FTS (index management tab), which also puts it back in the catalog: searchable while connected, "not connected" in
  * the panel when detached. Plus the Settings row "open setup" (a console copy serves; Release host only).
  *
  * --service-banner: the host with no service at all (nothing on its pipe, no exe to start): the banner, "Open setup"
@@ -254,17 +254,24 @@ async function userSpaceChecks({ page, check, waitFor, consoleErrors, hostReleas
     return 'removed, stays removed after a reload'
   })
 
-  // ── user-space FTS only (not the catalog) ──
+  // ── added in user-space FTS: joins the catalog ──
   const panelText = () => textOf(page, '.folder-index-panel')
   async function openIndexPanel() {
-    // the first time (no folder index yet) the panel asks where indexes are kept: answered as a user would, the
-    // first row (beside the app, the default); then the panel shows its folders and the add buttons. The question
+    // the first time (no folder index yet) the page asks where indexes are kept: answered as a user would, the
+    // first row (beside the app, the default); then the page shows the index tab by itself. The question
     // shows only once the indexes were read (data-loaded); a failed first read (the service still starting) is read
     // again when the page opens, so the page is opened again.
     let shown = false
     for (let attempt = 1; !shown; attempt++) {
       await openRoute(page, '/user-space-search', 'user space search')
       await waitFor('search page', () => page.evaluate(() => !!document.querySelector('.us-search-page')), 30_000)
+      const ask = page.locator('.us-search-page .fil-choice button.option')
+      const asked = await waitFor('the first-time question', async () => (await ask.count()) > 0, 5_000).catch(() => false)
+      if (asked) {
+        await domClick(ask.first())
+        // the answer itself opens the index tab: no click on it
+        await waitFor('index tab after the question', () => page.evaluate(() => !!document.querySelector('.folder-index-panel')), 15_000)
+      }
       const labels = [L.he.us.folderIndex.tabIndexes, L.en.us.folderIndex.tabIndexes]
       const tab = page.locator('.tab-btn').filter({ hasText: new RegExp(labels.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')) })
       if (!(await tab.count())) await domClick(page.locator([L.he.fts.bar.searchOptions, L.en.fts.bar.searchOptions].map((t) => `.us-search-page button[title="${t}"]`).join(', ')))
@@ -274,20 +281,14 @@ async function userSpaceChecks({ page, check, waitFor, consoleErrors, hostReleas
       try {
         shown = await waitFor('index panel loaded', () => page.evaluate(() =>
           !document.querySelector('.folder-index-panel[data-loaded]') ? false
-            : document.querySelector('.folder-index-panel .fi-location-choice') ? 'ask'
-              : document.querySelector('.folder-index-panel .fi-browse') ? 'panel' : false), 15_000)
+            : !!document.querySelector('.folder-index-panel .fi-browse')), 15_000)
       } catch (e) {
         if (attempt >= 3) throw new Error(`${e.message}; panel: ${await panelText()}`)
       }
     }
-    if (shown === 'ask') {
-      await domClick(page.locator('.folder-index-panel .fi-location-choice button.option').first())
-      await waitFor('location saved: the panel shows its folders', () => page.evaluate(() =>
-        !document.querySelector('.folder-index-panel .fi-location-choice') && !!document.querySelector('.folder-index-panel .fi-browse')), 15_000)
-    }
   }
 
-  await check('FTS only: add the VHD folder in "index management" (catalog untouched)', async () => {
+  await check('index management: add the VHD folder in "index management" (it joins the catalog)', async () => {
     vhd(`Mount-Vhd '${vhdPath}' R`, 'attach')
     await waitFor('R: mounted', async () => fs.existsSync(`R:\\${FOLDER}\\${NOTE_FILE}`), 30_000)
     await openIndexPanel()
@@ -299,11 +300,11 @@ async function userSpaceChecks({ page, check, waitFor, consoleErrors, hostReleas
       return t.includes(FOLDER) && t.includes(filesText) ? t : false
     }, 120_000).catch(async (e) => { throw new Error(`${e.message}; panel: ${oneLine(await panelText(), 500)}`) })
     await freshUserSpace() // waits for the roots to be drawn
-    if ((await content()).includes(FOLDER) || JSON.stringify(await storedRoots()).includes(FOLDER)) throw new Error('the folder showed up in the catalog')
+    await waitFor('the indexed folder in the catalog', async () => (await content()).includes(FOLDER) && JSON.stringify(await storedRoots()).includes(FOLDER), 15_000)
     return `panel: ${oneLine(status, 200)}`
   })
 
-  await check('FTS only: the folder is searchable while connected', async () => {
+  await check('index management: the folder is searchable while connected', async () => {
     await openRoute(page, '/user-space-search', 'user space search')
     await waitFor('search page', () => page.evaluate(() => !!document.querySelector('.us-search-page')), 30_000)
     // the folder button asks for a folder (pickFolder): the seam answers with the VHD folder
@@ -324,12 +325,12 @@ async function userSpaceChecks({ page, check, waitFor, consoleErrors, hostReleas
       .catch(async (e) => { throw new Error(`${e.message}; panel: ${oneLine(await panelText(), 500)}`) })
     return oneLine(t, 200)
   }
-  await check(`FTS only: detached -> "not connected" in the panel (${lang})`, async () => {
+  await check(`index management: detached -> "not connected" in the panel (${lang})`, async () => {
     vhd(`Dismount-Vhd '${vhdPath}'`, 'detach')
     return expectPanelNotConnected(lang)
   })
   lang = lang === 'en' ? 'he' : 'en'
-  await check(`FTS only: same, other UI language (${lang})`, async () => {
+  await check(`index management: same, other UI language (${lang})`, async () => {
     await reloadInLanguage(page, waitFor, lang)
     return expectPanelNotConnected(lang)
   })

@@ -1,89 +1,143 @@
-# Notebook editor: continue here (state of 2026-12-25, 01:40 Jerusalem)
+**Moved to another user (2026-12-31): read docs/handoff/2026-12-31/NOTEBOOK-EDITOR.md first; it wins over everything below.**
 
-Work goes on in one cloud session. This file replaces the
-"State" and task 1-2 parts of docs/NOTEBOOK-CLOUD-HANDOFF.md; the rules there, in the root CLAUDE.md and in
-KitveiHakodesh/docs/NOTEBOOK-EDITOR-BRIEF.md (dogma 10-14) stand.
+# Notebook editor: continue here (state of Sunday 2026-12-27, about 10:00 Jerusalem)
+
+Work was stopped by the user (tokens) and moves to another computer with a different Claude account. Nothing of the old sessions,
+agents or their machines can be reached: all that counts is on GitHub and in this repo. This file replaces the "State" and task 1-2 parts of
+docs/NOTEBOOK-CLOUD-HANDOFF.md; the rules there, in the root CLAUDE.md and in KitveiHakodesh/docs/NOTEBOOK-EDITOR-BRIEF.md stand.
+
+**SCOPE (user, 2026-12-27): the session that continues here works on the NOTEBOOK EDITOR ONLY** (editing .docx in Kitvei HaKodesh: FastDocView,
+vue-windowed-scroller and the editor's part of the app). Not the PDF viewer, search, HebrewBooks, zmanim, installer or releases, also when this
+file or another handoff names them. Something found there: one line to the user, no work and no message to another session.
 
 ## How to start on another computer
-1. Clone KleiKodesh/KleiKodeshProject with submodules (or `git pull`, then `git submodule update --init --recursive`,
-   no `submodule.recurse`). Also clone KleiKodesh/FastDocView and KleiKodesh/vue-windowed-scroller for their branches.
-2. Tell Claude: "Read docs/NOTEBOOK-CONTINUE.md, quote its key rules, then continue with 'Next steps' in order."
-3. The old session's agents cannot be reached from elsewhere: start new ones, each with its row below, the design in
-   docs/notebook-designs/ and the LibreOffice / VS Code / Word line the canon asks for.
-4. One session at a time works on this. No work from Friday candle lighting (Jerusalem) until Shabbat ends.
+1. GitHub access with write rights to KleiKodesh/KleiKodeshProject, KleiKodesh/FastDocView (FDV) and KleiKodesh/vue-windowed-scroller.
+2. Clone KleiKodeshProject with submodules (or `git pull`, then `git submodule update --init --recursive`, no `submodule.recurse`).
+3. Tell Claude: "Read docs/NOTEBOOK-CONTINUE.md and the root CLAUDE.md, quote the key rules, then continue with 'Next steps' in order."
+4. Each piece has its own file in docs/handoff/2026-12-27/ (copied here from the branches): read it before touching that piece.
+5. One coordinator at a time. No work from Friday candle lighting (Jerusalem) until Shabbat ends.
 
 ## The user's goal and rules, in short
-- "Keep going until both are merged to master" (the Layout tab, then Replace All), "then continue with other stuff",
-  pushing step by step.
-- The session is the ORCHESTRATOR: it gives tasks, READS each diff itself against the real source, sends back until
-  right, has QA read every diff, and only it lands on master. "I haven't checked" is not an answer: check, then report.
-- Data in the .docx as MS Word writes it (checked in real Word, both ways); commands, layout and display by
-  LibreOffice's actual code; editing, rendering and speed by VS Code / Monaco. Track changes: Word decides everything.
-  Calling something a bug needs the deciding source first.
-- Everything instant: Enter, Backspace, Delete, letter, undo, redo at or under Monaco, start / middle / end of 50,000
-  paragraphs, both views, key held down. A small change costs a small change.
+- Finish the Pages view, Layout tab, Replace All and command speed on master, step by step, then other features modelled on MS Word.
+- The session is the ORCHESTRATOR (.claude/skills/orchestrator/SKILL.md): it gives tasks, READS each diff against the real source, sends back until
+  right, has QA read large or risky diffs, alone starts GitHub runs and alone lands. "I haven't checked" is not an answer: check, then report.
+- It stays inside its own task and directs only the sessions IT started (user, 2026-12-27; orchestrator skill, rule 12).
+- A claim about a fault is verified before it is told (user, 2026-12-27: "maybe these words are actually twice in the document").
+- Data in the .docx as MS Word writes it (checked in real Word, both ways); commands, layout and display by LibreOffice's actual code; editing,
+  rendering and speed by VS Code / Monaco. What the user sees is never invented: it follows a known app whose source was opened.
+- Everything instant, at or under Monaco, in both views, 50,000 paragraphs, key held down. A small change costs a small change.
 - Only work verified working goes to master; the notebook editor stays dev-gated until the user chooses to show it.
-- Each Layout / Insert feature: sources cited, one undo step, written to the real docx, instant on 50,000 paragraphs, harness
-  check, NOTES.md, SUPPORTED-FEATURES.md, net48 + net10 builds.
-- Style parity with Word for all styles, note text and note reference included.
-- Few agents (18 was too many; no exact number given, this replaces "at most 2" in the older handoff). Agents start no GitHub run: they ask, the coordinator starts and combines them.
-- Deliberately not on the ribbon: search / replace, copy / paste, side bar, tab strip.
-- The user's computer may be used only when VS Code is not open on it.
+- Bring no questions to the user (asked of a consultant agent instead), except: deleting others' work or branches, permissions, a release, showing
+  the editor to users, a new cache in memory.
+- Few agents; tests in parallel, only the ones that belong to the piece. Speed claims only from one GitHub run beside Monaco.
 - Replies: English, short, plain words, answer first.
 
 ## On master
-App 8a8fc1911 (fonts, 2026-12-25), FastDocView c08470fe, scroller 83f4591.
-Issue #385 is closed and answered.
+App f4e3b507d and later, with the page organizer's own X (it asks, and waits for a save; Windows run 52077727380 green);
+FDV 3bd3d219, scroller dd600143. In since 26 Dec: find and Replace All by expressions, file index repairs, unsaved PDF work asked about at every way of
+leaving it (new tab confirmed on Windows, run 52074911710), Save all, one question at a close, the freeze cure, live tests on Linux
+(`node KitveiHakodesh/vue-frontend/e2e-hosted/run-linux-rig.mjs <scenario>`), one open Word run for all.
+
+## NO NEW WORK until the user says so (user, 2026-12-28, evening; wins over every "next" and "then" below)
+As said: "finish all what [you are] working on now but don't start working on new stuff till I tell you; fixing bugs is allowed no matter what".
+- To finish: command speed, caret places, page-ends, text beside objects, find in selected cells, the copy for Word (indents, line spacing, fonts).
+- Bugs go on: typing while an undo waits, an input method's word beside a box, cells over several rows across a page's end.
+- Waiting for the user's word: the Layout tab, body control, tables laid out page by page, the older Word modes, headers in a copy, steps 17-20.
+
+## PAUSED by the user, Tuesday 2026-12-29, 08:20 Jerusalem (wins over all below)
+All work stands still until the user says to go on; then the same limits as in "NO NEW WORK" above. Every session has stopped and pushed; the scheduled task
+(trig_01CTC9wJCa3NwjMEHKEYvBAc) is switched off, turn it on again when work resumes. Each tip's commit body has its own handoff.
+Landed 29 Dec: find in selected cells + copy for Word (FDV 31ea924e, app 3d3e2a356; branch-check green). Journal on master 20, PAGED_LAYOUT_VERSION 54.
+
+1. Command speed, nearest to landing: app wip/command-speed-6 d290eb244, FDV 3196640b, scroller c22e5a66 must land with it. Reviewed; golden, page-checks and
+   fidelity in Word green on 3e37d146 (no layout file changed since). branch-check green. Windows live 52459916994: 13 of 15 scenarios green, two stopped:
+   page-edge: cells-over-pages.mjs, "/stub.js does not provide an export named 'uiLanguage'" (the stub lacks a new export; cause not looked at);
+   cell-selection: runKept, cell-selection-scenario.mjs:579, 10 s without the console line it waits for (on Linux 28/0; test or page: not known).
+   Then again: those two; docx-package-save on the tip (52459921786 did not run); the six command-speed-* parts (52459965900 cancelled).
+   Slower than Monaco still: Pages view lists, numbering, style gallery, formats not drawn at the key; flow at the document's end (18 against 14 ms).
+2. Typing while an edit waits: app wip/typing-while-undo f57bd5010 (on 1's tip). Half done: 7 unit tests fail, the shortcut listeners, no live run yet.
+   List: docs/handoff/2026-12-27/typing-while-undo-faults.md on that branch. On master today, keys within some 20 ms: Ctrl+B then Delete takes the letter before the selection.
+3. Tables and paste: FDV wip/table-bugs 0565e661, app 5be2ea1b4 (journal 21). Reviewer's points: 4 done; 2 and 5 written, not fully run; 1 open: in the Pages view the second
+   Shift+arrow after a copy jumped to the paragraph before; 3 stays as Word does it. Then runs, NOTES, review.
+   Reviewer's cases for 1 (block "שורה 21", caret after ש; S = Shift+arrow, C copy, X cut, L a letter; 0 and 150 ms apart, with and without a held edit):
+   S C S C -> "ור"; S C S X -> "ור", text "שה 21"; S C S S C -> "ורה"; S C S L -> "ו", "שםה 21"; S C S Delete -> "ו", "שה 21".
+   For 2: "ו" bold, copied, three arrows, paste after 0 / 20 / 100 ms -> "שורהו 21", both ו bold.
+4. Text beside objects: FDV wip/text-beside 93a71a57 (version 55). Indents, columns and the kept paragraph mended in the known cases; the columns still decided in two places;
+   not run in Chromium 131. Then the reviewer, the long runs, golden.
+5. Row spans: FDV wip/row-spans 9c8f1a75 (version 56). A last mend touches ordinary tables: run 931, page checks, the 368 random documents again, then the reviewer.
+Waiting for the user's word besides the list above: moving text and cells by dragging as LibreOffice does (one undo step, formatting kept).
+
+## State of Tuesday 2026-12-29, 03:30 Jerusalem (older)
+Landed since: typing's place, headers and footers, objects through the page, cell selection, section after notes, order of marks, caret places,
+an input method's word beside a box, page-ends (FDV a61fac03, app 8b3c256c2). branch-check on master d2d7eb239 green. PAGED_LAYOUT_VERSION 54, journal 20.
+In work, a cloud session each; every tip has its open findings, none may land as it is:
+1. Command speed: app and FDV wip/command-speed-5, scroller c22e5a66. All of master merged in; its Linux live list and a review of the meeting with caret
+   places run. Then Windows live, save + fidelity in Word, golden, page-checks, the long command-speed-* runs beside Monaco. After it: wip/typing-while-undo.
+2. Text beside objects: FDV wip/text-beside (version 55). Five findings of its review: words twice in columns beside an object and with an object higher than its
+   column; a line lost with tabs; text drawn on two pictures that do not fit side by side; an edit in columns with notes. Then golden, 931 in both browsers.
+3. Find in selected cells + copy for Word: app and FDV wip/copy-for-word. Replace All could change cells not selected (an ended scope came back, a split cell);
+   the copy 5 times slower at 80,000 paragraphs; David pasted as Arial (the user's lead: Word's two sets, Latin and Hebrew, of font, size, bold, italic).
+Bug pieces after or beside them: wip/row-spans (cells over rows, tables in two columns, exact-height rows; version 56), wip/table-bugs.
+Run branch-check on the APP side BEFORE a landing too: page-ends broke 4 unit tests with a stand-in measurer.
+
+## State of Monday 2026-12-28, 12:00 Jerusalem (older; the rules in it stand)
+On master: the Pages view (B), with its golden files recorded anew; C's first parts; D, Replace All over line ends, in two speed steps; G; missing list definitions;
+text put at a paragraph's end. Old item "document 1 stops partway / its cut table of contents" and "Letters found on no page" (below): cured with B.
+Letters on no page in the corpus: 4,246 before, 2,723 now; drawn twice 4,539, now 184 (FDV test-data/paged-golden/letters.txt has each document).
+Five cloud sessions work, a piece each, on wip branches; the coordinator reviews, runs and lands. Landing order now:
+1. Typing's place, FDV wip/typing-place (accepted; journal 18). Then its `data-place` marks: the app part must land together with the pin.
+2. Headers and footers, app and FDV wip/headers-page-2 (journal 15's switches, page part 51). Open: a press swallowed by a toast in the live test, odd / even pages'
+   first press. After it: tables with a header row built anew for every page (wip/header-row-tables).
+3. Objects that go through the page, FDV wip/objects-through (accepted). Then text beside an object across paragraphs; then tdf160049 (17 pages against LibreOffice's 7).
+4. Replace All, FDV wip/line-ends-lighter, then a prototype: a changed paragraph keeps its old bytes by reference. Windows, shown, ms: lineEnds 947-950 against
+   Monaco's 590-646, plain 410-445 against 592 (run 52266167353). Fault: after a Replace All the page asks for all weights and sections again.
+5. Command speed, app wip/command-speed-5: letters typed behind an edit that is then refused are never lost without a word (in work).
+6. Cell selection, FDV and app wip/cell-selection (journal 19; the library's part accepted, the page's in work).
+Then app wip/enter-space, E (a paragraph over many pages, joinedLines), F (Layout tab), steps 17-20 below.
+Rule in use for objects where Word and LibreOffice differ: LibreOffice's way; where LibreOffice loses content that Word shows, Word's place.
+Open choices of the user (built as LibreOffice until told otherwise): a picture that does not fit in files of newer Word (Word: next page; recommended); one click into a
+header (Word: double click); a narrow table beside a picture (recommended: beside).
+Known, worse than before B: forcepoint75-1.rtf, forcepoint93-1.rtf (39 letters on no page each), tdf168017.docx (21 letters twice).
 
 ## Next steps, in landing order
-Repo of a branch: FDV = FastDocView, app = this repo. "Snapshot" = unfinished work saved at the pause (next section).
-1. FONTS: DONE, landed 2026-12-25 (FDV c08470fe, app 8a8fc1911; the check of the next master commit, 51686357591, is green).
-2. UNDONE LETTER: LANDED 2026-12-25 (app 612d4e487). UNDO CARET on top of it (an undone deletion, replacement or format of a selection
-   selects it again): app wip/undo-caret-app-2 9660e29f3, FDV wip/undo-caret-2 679789dd; local checks green, live 51713183753 /
-   51713185930, branch check 51713188244 and QA running; land when green (FDV first).
-3. ONE FETCH and 4. SECTION MARK NUMBER: LANDED 2026-12-25 (app 3cb07b9e7, FDV 608eeabd); full live 51694199001 154 of 154.
-   Left open: with a second window, held Enter makes that window ask 519 times and the presses reach the file only after 6.4 s
-   (51693720889; one window: 4 asks, 0.6 s), being looked into; Pages view: steps 8 and 12.
-5. JOINED LANDING: FDV wip/land-fidelity-3 26938b3a, app wip/land-fidelity-app-3 dee6df46d (on top of 3 + 4; layout version 42, journal
-   version 5). Harness 51692288260 green, QA of the merges: nothing that blocks. Running: package save 51692290976, golden 51692350357 (base
-   = master c08470fe: compare head / verify / tiny and lost letters with base), branch check 51693095814, live 51693098415. Then record
-   golden, land. Then "top of a page" (snapshot fdv-top) and the line of a section-ending paragraph (snapshot fdv-line).
-6. CUT SPEED: FDV wip/cut-speed-2 6a1ed1e0 (merged onto the joined landing, local tests green; EditSpeed bench on GitHub still to run).
-7. THE GAP FIX: rows after a hole in the page layout vanish (27 s) after an Enter near the top. One fix for list numbers,
-   Enter and Layout: FDV wip/gap-fix-2 4712aef0 (rowsAfterEditCheck.mjs red before, green after; in QA).
-8. LIST NUMBERS: FDV wip/list-numbers-2 (rewritten 2026-12-25 on cut speed + gap fix; the older list-numbers, fold and foldapp are
-   superseded). An anchor keeps what its span does to the counters, so an Enter reads two spans at most and names exactly the lists and
-   levels that moved; index version 35. Commit 1 green; commit 2 (what is told, the paged cache) has reds being fixed; commit 3 (the app)
-   next: held Enter in the Pages view must then ask few times.
-9. UNDO NEXT: FDV wip/undo-follow-up f5a1675b (undo-next merged in); harness 51553950491 (8d1fca77) and branch
-   check 51554908870 (app ecba8b78) were green; full live not run.
-10. LAYOUT TAB: FDV pages-layout-rebased-4 (newest tip), app c1ede08d, scroller pages-layout-rebased 71a5452. Harness and
-   Word comparison green on d4cc0bb7. Red: live 51556576433 (Enter right after a turn, both undone: pages stay landscape;
-   the reader's place over five turns; margins.narrow frame 104 ms), page checks 51556562200 (nested table 552 against
-   512 ms, jump in a 2000-row table 55 against 34 ms). Open: an idle re-read of a whole document took 17 s against 0.85
-   on master (local); the base step of random-pages is broken; golden tables-notes 51556569922 unread; seven random
-   documents with cut or missing text come first after the merge. User approved merging once checks pass. Version 43.
-11. REPLACE ALL in Pages view: FDV wip/replace-pages-2 b12ea2f5, app f883497dc, on top of the Layout tab.
-   Done = Replace All, undo, redo and the longest frame at or under Monaco in every round of one notebook-live run
-   (only_replace_speed=true).
-12. ENTER, state 2026-12-25: wip/keep-rows-3 in all three repos replaces the older keep-rows branches named below (merged with the gap
-   fix, step 7). Second window, held Enter: key to paint 28 ms (Monaco 20), 61 asks, in the file after 1.3 s (goal 1 s). Red in the full
-   live run 51701709303 (keep-rows-2): the reader's place on a scroll in the turn of an Enter, and on the Pages view switched to there.
-   Older notes: app wip/keep-rows a10fb4cf (FDV wip/keep-rows-pages ebaea56c, scroller wip/keep-rows 42bc93b2): branch check
-   green, live 51558446655 red in its two new checks. wip/instant-enter must NOT land (Enter 186 to 75 ms, but joins and
-   letters over a selection far slower). Order of the work: only rows in reach mounted (snapshot t1-scr-rows), rows 11
-   and 6 of the audit, join and replaced selection drawn in the key's turn, undo / redo, then 10, 9, 12, 7.
-13. STYLES / FIDELITY 2: FDV wip/docx-fidelity-2 a4b51004, app c9228e82; snapshot fdv-fidelity. Harness green; package
-   save red with about 35 differences to read ONE BY ONE and record; live red: keys inside a tracked insertion; branch check
-   51557486956 red in useFastDocViewEditor.nested.test.ts.
-14. DELETE CONTENT: FDV wip/delete-content 65683e6d. Harness green; cutting 50,000 plain paragraphs 22.5 to 6.5 ms,
-   formatted 25 to 28 (a little slower: look). Real Word answered 167 cases; the watcher works (51559688673: 3 of 5 and
-   red, as wanted). Package save 51559685099 red: read the bookmark, anchored-object, picture and text-direction cases. Prove from the source
-   that LibreOffice deletes a LOCKED content control without asking. Snapshot qe-fdv (probe of fields, comment marks).
-15. SAVE ASIDE: FDV wip/save-aside 1ccb1156, app 3e332187; QA round 2's fixes in snapshots fdv-save-aside and
-   app-save-aside; then short QA. Must: the kept-version notice was swallowed in useNotebookDocument.ts.
-16. FIELD TYPING (snapshots fdv-typing, app-typing; --link-edit fails locally: CountsNothing is per thread), then FIELD
-   COUNTERS (app wip/paused-1224-local-field-counters, same commit as app-counters; FDV wip/field-counters), after list numbers.
+Merge the newest master first, vue-tsc for app AND node after every merge (clean text merges hid type errors three times), then its runs,
+then land scroller and FDV, then the app. Never two dispatches of one workflow on one branch at once: the second cancels the first.
+B. PAGES VIEW (pages-view.md, pages-view-app.md, review-pages-view.md): FDV wip/golden-read 6da4d77f, app wip/strip-landing-3 380cce1ca (pins
+   ff0767e0: move the pin to the golden-read tip), scroller 36a82d00. MAY NOT LAND yet. In this order:
+   1. VERIFY THE FLOAT COUNTS (user's wish): 96 random documents, seeds 101-196, run 52076403145: words on no page or on two in 23 on the new
+      view, 73 on master. What was read on 27 Dec (breakWordsCheck.mjs floatDocument, drawnPages, lost): the generator writes each word W001, W002 ...
+      exactly once into the .docx, so "twice" is not in the document's text; a word counts as shown when its middle lies inside the page's body.
+      NOT verified: by eye. Open 3-4 failing seeds (--seeds 120 --whole --keep <folder>), check document.xml for the word, look at both pages, and at
+      the same file in LibreOffice (and real Word). A word clipped or out of the body by right would be a fault of the check, not of the view.
+   2. Mend the float rule by LibreOffice (two causes read, not built: pages-view.md), green in both browsers on two seeds of 96 and the older sets.
+   3. Printing: the app prepares print pages hidden, there the rule does not run: text twice in 3 of 64 (review-pages-view.md 1). Real print and master
+      not compared.
+   4. Pictures beside columns and tables, Hebrew: 7-9 of 64 (review 2); missing notes (review 3). Same verification first.
+   5. Take over the repair of "seed 28" (one page too few, long footnotes: pagedLayout.ts planBlocksChanged) from FDV wip/layout-tab-2.
+   6. Document 2's two table places; then a new recording, compare, --write, the reviewer's verdict, full live on Windows, landing.
+C. EDITOR COMMAND SPEED: app and scroller wip/command-speed-3 (command-speed.md), app tip c91018f8;
+   its 5 red undo-redraw checks are cured by wip/strip-landing-3 380cce1ca: merge that.. Windows run of flow-start on f22e90041: 52077147851
+   (read it). Before it: show marks 16 ms against Monaco's 17, heading 18/17, bold 27/18, indent 28/22. Next: formats drawn at once in the page.
+D. REPLACE ALL OVER LINE ENDS: app 17efe7af0, FDV 1eec279b, wip/replace-all-2 (replace-all.md, review-replace-all.md). MAY NOT LAND: the review was stopped
+   with no verdict. Windows on 2e8aafe31 / 1ea55e1e: branch check green, find-expression green, replace-speed (123,007 paragraphs; Replace All /
+   undo / redo, ms): plain 369/167/70, lineEnds 1455/917/719, overLineEnds 1859/1483/1941, joinedLines 17672/832/6427. Word's save check
+   green (52075649885). First of the review: does "\n" replaced touch a table cell's end, and what does Word do with ^p there.
+E. A PARAGRAPH OF MANY PAGES is measured whole and twice (pagedLayout.ts measurePass): the page stands still 11 s after a replace that joins all.
+   As LibreOffice: SwLayAction IsInterrupt and a frame per page (to be read in full).
+F. LAYOUT TAB: wip/layout-tab-2 in app (ccb8aa9df), FDV (e5e869d7), scroller (6635f8c) (layout-tab.md). The app does not build with the merged FDV: merge app
+   master first. Lands after B. 17 of 17 live on Windows before the merge (run 52070884479).
+G. Released view: paragraphs with contextual spacing lie over one another (pages-view.md, "After the landing", 1).
+Our own choices, to be told to the user when they land: a page ends before the line of an object that does not fit (LibreOffice lifts it); the host asks
+itself after 3 s without an answer of the page; Undo of deleted pages stays after a crop or OCR; a joined paragraph keeps the FIRST one's properties.
+Told to the user, no answer yet: the PDF blur leaves the text in the file (selectable, copyable). Suggested: a warning at the first use, a real
+"remove text" tool later.
+NOT PART OF THIS SESSION'S WORK, kept so that nothing is lost; only if the user gives it to somebody:
+- PDF package, app wip/pdf-nothing-lost-1 21545883f (docs/handoff/2026-12-27/pdf-package.md): its last two code commits need a reader; its branch check is
+  green (52076713167); pdf-unsaved and file-editing on Windows green too (52076711351).
+- A release: offered on 27 Dec, the user first wanted the organizer's X, which is on master now. The user decides.
+- Search engine: docs/handoff/2026-12-27/search-engine.md, its own session.
+
+Older steps, after B-G:
 17. HEADERS / FOOTERS: FDV wip/headers 81f919e3 (package save green), wip/header-heights 571e46ee (page checks red: jump in
    a 2000-row table 72 against 53 ms), app: snapshot app-headers. Must support page breaks and odd / even headers.
 18. INTERFACE, next pieces: app wip/paste-permission; FDV wip/format-toggle with snapshots ui-app2 and
@@ -115,16 +169,15 @@ Read the diff against its parent before use; never merge one into master.
   local-undo-redraw, local-field-counters and local-format-service are current; the others older, probably superseded.
 
 ## Versions (each landing takes master + 1)
-- DocxEditJournal.FormatVersion: master 3, joined 5. PAGED_LAYOUT_VERSION: master 41 (fonts), joined 42, Layout 43, top
-  of a page 44, section-ending line 45. Index: .docx 33, .doc 18, .rtf 35 on master; section mark number raises all three.
+- On master: DocxEditJournal.FormatVersion 17, DocxRandomAccessIndex.FormatVersion 38, PAGED_LAYOUT_VERSION 50 (B). Waiting: journal 14 (F), 18 (typing's place), 19 (cell selection); page layout 51 (headers); F and text beside objects take the next at landing.
 - Journal bytes and kinds given out: docs/notebook-designs/RULINGS.md.
 
 ## Runs
 - `gh api -X POST repos/KleiKodesh/<repo>/actions/workflows/<file>/dispatches -f ref=<branch> -f 'inputs[x]=y'`.
 - FastDocView: harness.yml (modes separated by ";", fonts, baseline), docx-package-save.yml (only_fidelity,
-  fidelity_cases), word-automation-probe.yml (script), page-checks.yml, random-pages.yml, word-page-compare.yml,
-  paged-layout-golden.yml (base, corpus, shards), quick-build.yml
-  (page-checks and random-pages only on the Layout and random-check branches: dispatch with that ref). App: branch-check.yml, notebook-live.yml, speed-audit.yml.
+  fidelity_cases), word-open.yml (the open Word: root CLAUDE.md), page-checks.yml, random-pages.yml, word-page-compare.yml,
+  paged-layout-golden.yml (sides, base, corpus, shards; the "base" side only when asked for), quick-build.yml
+  (page-checks and random-pages only on the Layout and random-check branches: dispatch with that ref). App: branch-check.yml, notebook-live.yml (scenarios, by name: all wanted of one commit in one run), speed-audit.yml.
 - Speed is compared only inside one run. LibreOffice's install fails now and then: re-run the failed job.
 
 ## Decisions (user, 2026-12-25: questions go to a consultant agent on the Fable model, and its answer is acted on)
@@ -142,7 +195,20 @@ For the user alone: deleting the old temp branches: app
 ## Known to the user already
 Page numbers carry on across a new section break, unlike Word. The usage limit stopped all agents on 2026-12-24.
 
-## Found on 2026-12-25 (after the steps they belong to)
+## Open, found on 2026-12-25 (newest first)
+- After a cut that begins right after a link with a page number: the joined paragraph in real Word is not checked (FastDocView run and XML: right).
+- Half an emoji can be deleted by a Backspace among keys waiting at a save (in master): fixed on `after-16` (A2).
+- Emoji joined of several characters, and variation selectors, are deleted one part at a time; LibreOffice and VS Code take them whole. No surrogate-pair test for note text.
+- After an undo, a selection moved by touch handles or a screen reader may be replaced by the undone one: by reading, in master too; cured in A.
+- Two views, both carets right after one field that is text, both press Backspace within one edit's time: the second takes a letter (read in code only).
+- Undo caret: one Backspace swallowed in a rare order; a click and a key while an Enter is being undone is refused.
+- Pages view, held Enter: slowest press 59 ms against Monaco's 41, longest frame 65 against 41 (B).
+- Cutting 50,000 formatted paragraphs 28 ms against 25 before. DocxBlocksChange.cs MovedEnd reaches too far.
+- A figure number (REF) in a header or footer, or in a note open for typing, keeps the old number until it is read again.
+- A find landing on a hidden copy of a line; a line clipped behind repeated header rows counts as shown; replacing an empty range makes an empty undo step.
+- The branch check downloads Unicode's word-break file at each run (gen-unicode-word-break.py): red when that site answers 503. It should not depend on another site.
+
+## Found earlier on 2026-12-25 (written before the landings above: check against master first)
 
 - Joined landing (5), golden run 51692350357: its 24 changed page starts were explained one by one (8 are older, FDV 92af0de7:
   the golden file was never recorded again). Record the golden file AND test-data/paged-golden/letters.txt (missing at 26938b3a, so
@@ -173,3 +239,8 @@ Page numbers carry on across a new section break, unlike Word. The usage limit s
   not, and measure provisional blocks again. Document 2 also gives 4375 / 4376 pages: cause not looked for.
 - The Pages view may stop for good when a pass waits for the index ("try later", pagedLayout.ts:757 -> pagedView.ts:1064 isStalled, cleared only
   by a jump or a reset): read in code, seen once in a verify warmup at page 721. Must go on by itself.
+- Letters the golden's letters check finds on no page or on two, in 76 of 931 documents (FDV test-data/paged-golden/letters.txt), older than this work:
+  look at the real books first (paged-real/hon-yosef.doc 414 lost, hon-yosef-libreoffice.docx 271), then the largest. Fault or a miscount of the check: not known.
+- Tables by rows (FDV docs/paged-view/TABLE-ROWS-DESIGN.md on undo-next-2): the consultant accepted the design with conditions (written there). First two Word runs:
+  Word's saved w:tblGrid against the widths it shows; a row added with the rows below keeping their w:cnfStyle. A big table nested in one cell
+  stays one unit until its own step (needs the user's yes to leave it longer).

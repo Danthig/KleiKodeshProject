@@ -49,7 +49,7 @@ const ALL_NAV_ITEMS: AppNavItem[] = [
   navItem('היברו-בוקס', 'hbooks', 'Alt+3'),
   navItem('ספריית היברו-בוקס', 'hbooks', '', 'hbooksLibrary'),
   navItem(HEBREW_BOOKS_SEARCH, 'hbooksSearch', 'Alt+8'),
-  navItem('פתח קובץ', 'folder', 'Alt+4'),
+  navItem('פתח קובץ', 'folder', 'Ctrl+O'),
   navItem('חיפוש קבצים', 'fileSearch', 'Alt+5'),
   navItem('אזור אישי', 'userSpace', 'Alt+6'),
   navItem('חיפוש תוכן בקבצים אישיים', 'userSpaceSearch', 'Alt+7'),
@@ -57,7 +57,7 @@ const ALL_NAV_ITEMS: AppNavItem[] = [
   ...(import.meta.env.DEV ? [navItem('מחברות', 'notebooks', '')] : []),
   // Dictionary, calendar and halachic units are not destinations any more: they are
   // widgets (features/widgets) and open from the title bar's widgets & tools menu.
-  navItem('אתרים ותוספים', 'globe', 'Alt+9'),
+  navItem('אתרים ותוספים', 'websites', 'Alt+9'),
 ]
 
 

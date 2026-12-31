@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onBeforeUpdate, onUpdated, ref, watch, type StyleValue } from 'vue'
-import { domOffset, placeCaret } from '@/features/notebooks/notebookDomText'
+import { domOffset, placeCaret, placesBefore } from '@/features/notebooks/notebookDomText'
 import { vFastDocViewFontwork } from './fastDocViewFontwork'
 import { vFastDocViewShapeText } from './fastDocViewShapeText'
 import { vFastDocViewMath } from './fastDocViewMath'
@@ -23,11 +23,14 @@ const props = defineProps<{
   textStyle?: StyleValue
   editable?: boolean
 }>()
+/** The text element is about to be written anew: what is selected in it is there for the last time. */
+const emit = defineEmits<{ beforeRedraw: [] }>()
 
 // Editing: a block drawn again from the file (after typing is saved) replaces its text nodes, which would put the
-// caret back at the paragraph's start - the caret inside it is kept at the same text offset.
+// caret back at the paragraph's start - the caret inside it is kept at the same text offset, on its side of a picture and the like there.
 const textRoot = ref<HTMLElement | null>(null)
-let caretOffset: number | null = null
+let caret: { offset: number; places: number } | null = null
+const placeIn = (root: HTMLElement, node: Node, offset: number) => ({ offset: domOffset(root, node, offset), places: placesBefore(root, node, offset).places ?? 0 })
 // The browser's typing changes the text element, not `html`. Read from the file again with the very HTML it had before (a letter
 // undone before it was read back), Vue writes nothing: the element is made anew when what it shows is not that HTML - its text or its
 // formatting (VS Code viewLine.ts ViewLine.renderLine compares the whole render input, decorations too). Only an element the browser
@@ -50,27 +53,30 @@ watch([() => props.block, () => props.html] as const, ([block, html], [, before]
 }, { flush: 'post' })
 onBeforeUnmount(() => { if (textRoot.value) rootReplaced(textRoot.value) })
 onBeforeUpdate(() => {
-  caretOffset = null
+  if (props.editable) emit('beforeRedraw')
+  caret = null
   const root = textRoot.value
   if (!props.editable || !root) return
   const selection = root.ownerDocument.defaultView?.getSelection()
-  if (!selection?.isCollapsed || !selection.focusNode || !root.contains(selection.focusNode)) return
-  caretOffset = domOffset(root, selection.focusNode, selection.focusOffset)
+  // the caret is in this row, asked of the DOM's own ends: `isCollapsed` lays out the page, once for each row drawn in the same update (a zoom)
+  if (!selection?.focusNode || !root.contains(selection.focusNode) || selection.anchorNode !== selection.focusNode || selection.anchorOffset !== selection.focusOffset) return
+  caret = placeIn(root, selection.focusNode, selection.focusOffset)
 })
 onUpdated(() => {
-  if (caretOffset === null || !textRoot.value) return
+  if (!caret || !textRoot.value) return
   const root = textRoot.value
   const selection = root.ownerDocument.defaultView?.getSelection()
   // only when the redraw took the caret away (the selection left this paragraph's new nodes)
-  if (selection?.focusNode && root.contains(selection.focusNode) && domOffset(root, selection.focusNode, selection.focusOffset) === caretOffset) return
-  placeCaret(root, caretOffset)
-  caretOffset = null
+  const now = selection?.focusNode && root.contains(selection.focusNode) ? placeIn(root, selection.focusNode, selection.focusOffset) : null
+  if (now?.offset === caret.offset && now.places === caret.places) return
+  placeCaret(root, caret.offset, caret.places)
+  caret = null
 })
 </script>
 
 <template>
   <div class="reading-column-line fast-doc-view-block" :style="columnStyle">
-    <div :key="redraws" ref="textRoot" v-fast-doc-view-tabs v-fast-doc-view-fontwork v-fast-doc-view-shape-text v-fast-doc-view-math class="fast-doc-view-block-text word-document" :class="{ editable }" :style="textStyle" :[FAST_DOC_VIEW_TEXT_ROOT_ATTRIBUTE]="editable ? '' : undefined" v-html="html" />
+    <div :key="redraws" ref="textRoot" v-fast-doc-view-tabs v-fast-doc-view-fontwork v-fast-doc-view-shape-text v-fast-doc-view-math class="fast-doc-view-block-text word-document" :class="{ editable, 'has-whole-words': html.includes('data-whole-words') }" :style="textStyle" :[FAST_DOC_VIEW_TEXT_ROOT_ATTRIBUTE]="editable ? '' : undefined" v-html="html" />
   </div>
 </template>
 
@@ -96,6 +102,17 @@ onUpdated(() => {
   color: inherit;
   font-family: inherit;
   line-height: inherit;
+}
+/* Words kept whole beside an object (the library's WordWholeWords) are known to fit a column of 160 pt. A narrower one breaks them again, or they would
+   run over it: the column's own width decides (a narrow window or pane, a set reading width, a large zoom), in the document's points - a container's width
+   is read inside its zoom. A container for these rows only. */
+.fast-doc-view-block-text.has-whole-words {
+  container: fast-doc-view-text / inline-size;
+}
+@container fast-doc-view-text (max-width: 159.99pt) {
+  .fast-doc-view-block-text.has-whole-words :deep([data-whole-words]) {
+    overflow-wrap: anywhere;
+  }
 }
 /* note references in the text: clickable (they open their note in the notes pane) */
 .fast-doc-view-block :deep(.note-reference) {

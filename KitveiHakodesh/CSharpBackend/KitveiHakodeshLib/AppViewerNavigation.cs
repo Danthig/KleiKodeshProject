@@ -64,7 +64,7 @@ namespace KitveiHakodeshLib
                 _HideSplash();
                 // Put OS focus on the web content on first load so trackpad/keyboard gestures
                 // (e.g. swipe-to-switch-tab) work immediately without the user clicking the page.
-                FocusWebContent();
+                FocusLoadedContent();
                 if (Visible) _focusedOnFirstShow = true; // shown already: no second focus on a later show
                 // Guarantee horizontal trackpad swipes reach the page even when WinForms (not the
                 // web content) holds focus — Windows routes WM_MOUSEHWHEEL to the focused window.
@@ -127,6 +127,7 @@ namespace KitveiHakodeshLib
                         // for good (their origins could never be freed). Not on the first load: a file the app was
                         // started with is registered just before it (StartupOpenEvent).
                         if (_firstNavigationSettled) _localFile?.ForgetServedFolders();
+                        _pageStarting = true;
                         PageNavigationStarting?.Invoke(this, EventArgs.Empty);
                     }
                     return;
@@ -179,12 +180,22 @@ namespace KitveiHakodeshLib
 
             // Re-register the host-facts script with the current values (the persisted dark
             // mode may have changed) before navigating.
-            if (_dbInjectionScriptId != null)
-                _webView.CoreWebView2.RemoveScriptToExecuteOnDocumentCreated(_dbInjectionScriptId);
-            _dbInjectionScriptId = await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                JsBridge.ForAppFramesOnly(JsBridge.Script + "\n" + HostFactsScript()));
+            await RegisterHostFactsAsync();
 
             _webView.CoreWebView2.Navigate(AppShellUrl);
+        }
+
+        /// <summary>
+        /// Puts the bridge script with the current host facts in place of the registered one. The new
+        /// one first: a page load in between must never find none.
+        /// </summary>
+        private async Task RegisterHostFactsAsync()
+        {
+            string old = _dbInjectionScriptId;
+            _dbInjectionScriptId = await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                JsBridge.ForAppFramesOnly(JsBridge.Script + "\n" + HostFactsScript()));
+            if (old != null)
+                _webView.CoreWebView2.RemoveScriptToExecuteOnDocumentCreated(old);
         }
     }
 }

@@ -68,6 +68,7 @@ public sealed class UserSessionBinding(
 
             WindowsIdentity user = CaptureClient(firstConnection);
             UserSessionProcess.ServedSessionId = UserSessionProcess.SessionOfPipeClient(firstConnection);
+            UserSessionProcess.ServedUser = user.User;
             UserProfile.BindToUser(user.AccessToken);
             logger.LogInformation("Serving {User}; profile bound (AppData {AppData})", user.Name, UserProfile.RoamingAppData);
         }
@@ -126,7 +127,7 @@ public sealed class UserSessionBinding(
             {
                 if (await dispatcher.TryDispatchStreamAsync(request, resp => FrameProtocol.WriteFrameAsync(pipe, resp, ct), ct))
                     return;
-                byte[] response = await dispatcher.DispatchAsync(request, ct);
+                byte[] response = await dispatcher.DispatchAsync(request, ct, stop => FrameProtocol.WaitForCloseAsync(pipe, stop));
                 await FrameProtocol.WriteFrameAsync(pipe, response, ct);
             }
             catch (OperationCanceledException) { }

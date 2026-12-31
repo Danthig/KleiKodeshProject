@@ -54,9 +54,14 @@ public static class WindowsServiceMode
     {
         "pickLocalFile", "pickLocalPdf", "pickDatabaseFile", "pickFolder", "pickSeforimDbPath",
         "exportToWord", "pasteIntoWord", "openInDefaultApp", "revealInFolder", "deleteNotebookFile", "convertFileToDocx",
+        "explorerList", "explorerPlaces", "explorerNearest", "explorerIcon", "explorerDo",
     };
 
     public static bool IsDesktopOnlyOp(string op) => DesktopOnlyOps.Contains(op);
+
+    /// <summary>The file explorer's ops change the user's files. In the app the host answers them, to its own page only; the service does for the dev
+    /// server alone, never for another caller of a copy that runs as the user.</summary>
+    public static bool IsRefusedOutsideDev(string op) => op.StartsWith("explorer", StringComparison.Ordinal) && Environment.GetEnvironmentVariable("KHS_DEV_SERVER") != "1";
 
     public static string DesktopOnlyOpError(string op) =>
         "'" + op + "' needs the user's desktop and is not available from the Windows service; the host application does it.";
@@ -64,11 +69,14 @@ public static class WindowsServiceMode
     /// <summary>
     /// Who may talk to the pipe. The default DACL of a pipe created by SYSTEM admits nobody
     /// else; every logged-on user must be able to connect, and only SYSTEM may create more
-    /// instances. Harmless on a console instance (its own user already had full access).
+    /// instances. Never from another computer: the pipe is this one's own. Harmless on a console instance (its own user already had full access).
     /// </summary>
     public static PipeSecurity PipeSecurity()
     {
         var security = new PipeSecurity();
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
             PipeAccessRights.ReadWrite, AccessControlType.Allow));
@@ -81,8 +89,9 @@ public static class WindowsServiceMode
     }
 
     // Computed once: a pipe instance is created on every accept, and WindowsIdentity.GetCurrent
-    // opens a token handle each time.
-    private static readonly SecurityIdentifier ProcessUserSid = ReadProcessUserSid();
+    // opens a token handle each time. Only Windows has one (the pipe's access list, its one reader, is Windows' too): the dev host on Linux
+    // (KitveiHakodeshService.LinuxDevHost) asks this class only whether it is a service.
+    private static readonly SecurityIdentifier ProcessUserSid = OperatingSystem.IsWindows() ? ReadProcessUserSid() : null!;
 
     private static SecurityIdentifier ReadProcessUserSid()
     {

@@ -29,7 +29,10 @@ public sealed class UserSpaceFolderIndexes : IDisposable
     private readonly object _gate = new();
     private readonly List<UserSpaceFolderIndexEntry> _entries = new();
     /// <summary>Index directories that could not be opened: shown as failed, removable.</summary>
-    private readonly List<(string Folder, string Directory, string Error)> _unopenable = new();
+    private readonly List<(string Folder, string Directory, string Location, string Error)> _unopenable = new();
+    /// <summary>Entries of a running reset or move (under <see cref="_gate"/>): out of <see cref="_entries"/> for a moment, but an outer
+    /// folder's pass still leaves their folders out.</summary>
+    private List<UserSpaceFolderIndexEntry> _resetting = new();
     private readonly SemaphoreSlim _membershipGate = new(1, 1);
     /// <summary>Searches and snippet requests read side by side; a removal, a rebuild of <see cref="_set"/> and the shutdown write.</summary>
     private readonly UserSpaceFolderIndexReadWriteGate _searchGate = new();
@@ -209,7 +212,8 @@ public sealed class UserSpaceFolderIndexes : IDisposable
     {
         IReadOnlyList<LocalVolume> openingVolumes = LocalVolumeWatcher.Volumes;
         var found = new List<(string Directory, UserSpaceFolderIndexMeta Meta)>();
-        foreach (string root in UserSpaceFolderIndexLocations.AllRoots())
+        IReadOnlyList<string> roots = UserSpaceFolderIndexLocations.AllRoots();
+        foreach (string root in roots)
         {
             bool rootExists;
             try { rootExists = Directory.Exists(root); }
@@ -217,6 +221,8 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             if (!rootExists) continue;   // a chosen folder on a drive not connected now: its indexes open on the next start
             foreach (string directory in Directory.EnumerateDirectories(root))
             {
+                // a place chosen inside another one holds indexes itself: it is not an index without its meta file
+                if (roots.Any(r => UserSpaceFolderIndexLocations.SamePath(r, directory))) continue;
                 // a move to another drive killed half-way leaves "<hash>.moving": never an index
                 if (directory.EndsWith(UserSpaceFolderIndexLocations.MovingSuffix, StringComparison.OrdinalIgnoreCase)) { DeleteDirectoryReporting(directory); continue; }
                 UserSpaceFolderIndexMeta? meta;
@@ -224,7 +230,7 @@ public sealed class UserSpaceFolderIndexes : IDisposable
                 catch (Exception exception)
                 {
                     HandledErrorLog.Report($"Folder index: could not read the meta file in {directory}", exception);
-                    lock (_gate) _unopenable.Add(("", directory, exception.ToString()));
+                    lock (_gate) _unopenable.Add(("", directory, UserSpaceFolderIndexLocations.UserSpace, exception.ToString()));
                     continue;
                 }
                 if (meta is null)
@@ -243,6 +249,14 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             var (directory, meta) = copies.OrderByDescending(c => UserSpaceFolderIndexLocations.SamePath(
                 Path.GetDirectoryName(c.Directory)!, UserSpaceFolderIndexLocations.Root(UserSpaceFolderIndexLocations.Of(c.Meta)))).First();
             foreach (var stale in copies.Where(c => c.Directory != directory)) DeleteDirectoryReporting(stale.Directory);
+            // an index from before places existed is known as the HebrewBooks one only by that folder's setting: written down, so
+            // that it stays so when the setting goes (an app reset clears it)
+            if (meta.Location.Length == 0 && UserSpaceFolderIndexLocations.Of(meta) == UserSpaceFolderIndexLocations.HebrewBooks)
+            {
+                meta.Location = UserSpaceFolderIndexLocations.HebrewBooks;
+                try { meta.Write(directory); }
+                catch (Exception exception) { HandledErrorLog.Report($"Folder index: could not write the meta file in {directory}", exception); }
+            }
             try
             {
                 UserSpaceFolderIndexEntry entry = OpenEntry(directory, meta, openingVolumes);
@@ -251,7 +265,7 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             catch (Exception exception)
             {
                 HandledErrorLog.Report($"Folder index: could not open the index of {meta.Folder} ({directory})", exception);
-                lock (_gate) _unopenable.Add((meta.Folder, directory, exception.ToString()));
+                lock (_gate) _unopenable.Add((meta.Folder, directory, UserSpaceFolderIndexLocations.Of(meta), exception.ToString()));
             }
         }
         UserSpaceFolderIndexLocations.ForgetEmptyPreviousFolders();
@@ -260,15 +274,20 @@ public sealed class UserSpaceFolderIndexes : IDisposable
     }
 
     /// <summary>Opens one index directory as an entry (its engine, connection state, document count).</summary>
-    private static UserSpaceFolderIndexEntry OpenEntry(string directory, UserSpaceFolderIndexMeta meta, IReadOnlyList<LocalVolume> volumes)
+    /// <param name="created">The engine index when it was just created (a reset); null = opened from the directory.</param>
+    private static UserSpaceFolderIndexEntry OpenEntry(string directory, UserSpaceFolderIndexMeta meta, IReadOnlyList<LocalVolume> volumes,
+        UserSpaceIndex? created = null)
     {
         NativeAbi.UseMessagePack();   // the engine answers in MessagePack (once per process)
-        UserSpaceIndex engine = OpenOrRebuild(directory, meta);
+        UserSpaceIndex engine = created ?? OpenOrRebuild(directory, meta);
         var entry = new UserSpaceFolderIndexEntry(meta.Folder, directory, engine, meta);
         bool connected = IsConnected(entry, volumes);
         if (!connected) entry.VolumeStop.Cancel();
         else RememberMount(entry, volumes);
         if (meta.Paused) entry.PauseStop.Cancel();
+        // the engine merges an index of several segments by itself from its open on. Not while the index is paused (nothing runs
+        // then), nor with PDFs waiting (their first batch would stop it and its work be lost): it is merged after them
+        if (entry.IsHeld || meta.PdfsWaitingForText.Count > 0) entry.StopMerging();
         lock (entry.State) { entry.State.Documents = engine.Documents().Count; entry.State.Connected = connected; entry.State.Paused = meta.Paused; }
         return entry;
     }
@@ -381,6 +400,7 @@ public sealed class UserSpaceFolderIndexes : IDisposable
                     if (broken < 0) return new UserSpaceFolderIndexRemoveResult();
                     string brokenDirectory = _unopenable[broken].Directory;
                     _unopenable.RemoveAt(broken);
+                    RelistAround(real);
                     return new UserSpaceFolderIndexRemoveResult { Removed = true, Directory = brokenDirectory, DeleteError = DeleteDirectoryReporting(brokenDirectory) };
                 }
                 _entries.Remove(entry);
@@ -388,18 +408,26 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             await CloseEntryAsync(entry).ConfigureAwait(false);
             string error = DeleteDirectoryReporting(entry.Directory);
 
-            IReadOnlyList<LocalVolume> outerVolumes = LocalVolumeWatcher.Volumes;
-            foreach (UserSpaceFolderIndexEntry outer in Entries().Where(e => IsInside(entry.Folder, e, outerVolumes)))
-            {
-                // its next pass lists the whole folder (the removed folder's files are not in it yet); not set here: a pass of it
-                // running now would overwrite the marker when it ends
-                Interlocked.Exchange(ref outer.RelistRequested, 1);
-                QueuePass(outer);
-            }
+            RelistAround(entry.Folder);
             NotifyStatus();
             return new UserSpaceFolderIndexRemoveResult { Removed = true, Directory = entry.Directory, DeleteError = error };
         }
         finally { _membershipGate.Release(); }
+    }
+
+    /// <summary>The indexes around a folder whose own index was removed list their whole folder again: its files are not in them yet.</summary>
+    private void RelistAround(string folder)
+    {
+        IReadOnlyList<LocalVolume> volumes = LocalVolumeWatcher.Volumes;
+        foreach (UserSpaceFolderIndexEntry outer in Entries().Where(e => IsInside(folder, e, volumes))) Relist(outer);
+    }
+
+    /// <summary>The index's next pass lists its whole folder. Its marker is not cleared here: a pass of it running now would overwrite
+    /// that when it ends.</summary>
+    private void Relist(UserSpaceFolderIndexEntry entry)
+    {
+        Interlocked.Exchange(ref entry.RelistRequested, 1);
+        QueuePass(entry);
     }
 
     /// <summary>Stops an entry already taken out of the list: its pass is cancelled and waited for, no search reads it, and its
@@ -416,6 +444,7 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             DetachSet();
             foreach (UserSpaceFolderIndexEntry other in Entries()) UserSpaceIndex.AttachTo(other.Engine.Index, Array.Empty<UserSpaceIndex>());
             UserSpaceIndex.AttachTo(entry.Engine.Index, Array.Empty<UserSpaceIndex>());
+            entry.CloseWriter();   // the gate was passed above and no work starts on a removed entry
             entry.Engine.Dispose();
         }
     }
@@ -451,8 +480,11 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             IReadOnlyList<LocalVolume> volumes = LocalVolumeWatcher.Volumes;
             List<UserSpaceFolderIndexEntry> moving;
             lock (_gate)
+            {
                 moving = _entries.Where(e => UserSpaceFolderIndexLocations.Of(e.Meta) == location
                                              && !UserSpaceFolderIndexLocations.SamePath(Path.GetDirectoryName(e.Directory)!, root)).ToList();
+                _resetting = moving;   // a pass of an outer folder meanwhile still leaves their files out
+            }
             foreach (UserSpaceFolderIndexEntry entry in moving)
             {
                 lock (_gate) _entries.Remove(entry);
@@ -481,17 +513,110 @@ public sealed class UserSpaceFolderIndexes : IDisposable
                 catch (Exception exception)
                 {
                     HandledErrorLog.Report($"Folder index: could not open the moved index of {entry.Folder} ({opened})", exception);
-                    lock (_gate) _unopenable.Add((entry.Folder, opened, exception.ToString()));
+                    lock (_gate) _unopenable.Add((entry.Folder, opened, location, exception.ToString()));
                     errors.Add($"{entry.Folder}: {exception.Message}");
                 }
             }
             UserSpaceFolderIndexLocations.ForgetEmptyPreviousFolders();
             NotifyStatus();
         }
-        finally { _membershipGate.Release(); }
+        finally
+        {
+            lock (_gate) _resetting = new();
+            _membershipGate.Release();
+        }
         UserSpaceFolderIndexLocationResult result = Location(location);
         result.MoveError = string.Join("\n", errors);
         return result;
+    }
+
+    /// <summary>
+    /// Deletes every index of a place and builds each again from nothing, in the same directory; one that could not be opened is
+    /// made new too, and a paused one builds again. Not a remove and an add per folder: an index inside another indexed folder
+    /// would not be added again (<see cref="AddFolderAsync"/> answers with the outer one). Returns "" or what went wrong, one line per index.
+    /// </summary>
+    public async Task<string> ResetLocationAsync(string location)
+    {
+        if (!UserSpaceFolderIndexLocations.IsKnown(location)) throw new ArgumentException($"Unknown index place: {location}");
+        await Opened().ConfigureAwait(false);
+        await _membershipGate.WaitAsync().ConfigureAwait(false);
+        var errors = new List<string>();
+        try
+        {
+            IReadOnlyList<LocalVolume> volumes = LocalVolumeWatcher.Volumes;
+            List<(string Directory, UserSpaceFolderIndexEntry? Entry)> resetting;
+            lock (_gate)
+            {
+                resetting = _entries.Where(e => UserSpaceFolderIndexLocations.Of(e.Meta) == location)
+                    .Select(e => (e.Directory, (UserSpaceFolderIndexEntry?)e)).ToList();
+                resetting.AddRange(_unopenable.Where(u => u.Location == location).Select(u => (u.Directory, (UserSpaceFolderIndexEntry?)null)));
+                _resetting = resetting.Where(r => r.Entry is not null).Select(r => r.Entry!).ToList();
+            }
+            var fresh = new List<UserSpaceFolderIndexEntry>();
+            foreach ((string directory, UserSpaceFolderIndexEntry? entry) in resetting)
+            {
+                string folder = entry?.Folder ?? "";
+                UserSpaceFolderIndexMeta? old = entry?.Meta;
+                UserSpaceFolderIndexMeta FreshMeta() => new()
+                {
+                    Folder = old!.Folder, Location = location,
+                    VolumeId = old.VolumeId, VolumeSerial = old.VolumeSerial, VolumeLabel = old.VolumeLabel, LastMountPath = old.LastMountPath,
+                };
+                try
+                {
+                    // an unreadable meta file throws here, before anything is deleted: its folder is not known, so it cannot be built again
+                    old ??= UserSpaceFolderIndexMeta.TryRead(directory)
+                        ?? throw new InvalidDataException($"No meta file in {directory}");
+                    folder = old.Folder;
+                    if (entry is not null)
+                    {
+                        lock (_gate) _entries.Remove(entry);
+                        await CloseEntryAsync(entry).ConfigureAwait(false);
+                    }
+                    string deleteError = DeleteDirectoryReporting(directory);
+                    if (deleteError.Length > 0) throw new IOException(deleteError);
+                    NativeAbi.UseMessagePack();
+                    UserSpaceIndex engine = UserSpaceIndex.Create(UserSpaceFolderIndexPaths.EngineDirectory(directory));
+                    UserSpaceFolderIndexMeta meta = FreshMeta();
+                    try
+                    {
+                        meta.Write(directory);
+                        UserSpaceFolderIndexEntry opened = OpenEntry(directory, meta, volumes, engine);
+                        lock (_gate)
+                        {
+                            _unopenable.RemoveAll(u => u.Directory == directory);
+                            _entries.Add(opened);
+                        }
+                        fresh.Add(opened);
+                    }
+                    catch
+                    {
+                        engine.Dispose();
+                        throw;
+                    }
+                }
+                catch (Exception exception)
+                {
+                    HandledErrorLog.Report($"Folder index: could not reset the index of {folder} ({directory})", exception);
+                    errors.Add($"{(folder.Length > 0 ? folder : directory)}: {exception.Message}");
+                    if (old is null) continue;   // its folder is not known and nothing was deleted
+                    // what a failed delete left still names its folder, so a later reset (or remove) finds it
+                    try { FreshMeta().Write(directory); }
+                    catch (Exception metaException) { HandledErrorLog.Report($"Folder index: could not write the meta file in {directory}", metaException); }
+                    if (entry is not null)   // else it is still listed as one that cannot be opened
+                        lock (_gate) _unopenable.Add((entry.Folder, directory, location, exception.ToString()));
+                }
+            }
+            // only once all are listed again: the pass of an outer folder leaves out the indexed folders inside it
+            foreach (UserSpaceFolderIndexEntry entry in fresh) QueuePass(entry);
+            NotifyStatus();
+        }
+        finally
+        {
+            lock (_gate) _resetting = new();
+            _membershipGate.Release();
+        }
+        return string.Join("\n", errors);
     }
 
     /// <summary>Deletes a directory tree; a file still held a moment is tried again. Returns "" or the full error (also reported).</summary>
@@ -578,11 +703,15 @@ public sealed class UserSpaceFolderIndexes : IDisposable
         try
         {
             // indexes inside this one, in this one's form (an index of the other kind on the same drive included)
-            List<string> inner = Entries().Where(e => e != entry && Holds(e.Folder, entry, passVolumes) && !string.Equals(FormOf(e.Folder, entry, passVolumes), entry.Folder, StringComparison.OrdinalIgnoreCase))
-                .Select(e => FormOf(e.Folder, entry, passVolumes)).ToList();
+            List<UserSpaceFolderIndexEntry> listed;
+            lock (_gate) listed = _entries.Concat(_resetting).Distinct().ToList();
+            List<UserSpaceFolderIndexEntry> innerEntries = listed.Where(e => e != entry && IsInside(e.Folder, entry, passVolumes) && !string.Equals(FormOf(e.Folder, entry, passVolumes), entry.Folder, StringComparison.OrdinalIgnoreCase)).ToList();
+            List<string> inner = innerEntries.Select(e => FormOf(e.Folder, entry, passVolumes)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             using UserSpaceFolderIndexPdfText.PassHold hold = _pdfText.HoldForPass(entry);
-            hold.Wrote = UserSpaceFolderIndexPass.Run(entry, inner, NotifyStatus, path => _pdfText.Queue(entry, path), token.Token,
-                stillThere: () => IsReachable(entry));
+            UserSpaceFolderIndexPass.Run(entry, inner, NotifyStatus, path => _pdfText.Queue(entry, path), token.Token,
+                stillThere: () => IsReachable(entry),
+                // while this one took their files in, the inner ones may have missed changes: they look through their folders once
+                givesUpFiles: () => { foreach (UserSpaceFolderIndexEntry e in innerEntries.Where(e => !e.IsRemoved)) Relist(e); });
             _pdfText.QueueWaiting(entry);   // before "ready": IsBusy never reads a moment with neither the pass nor its PDFs
             lock (entry.State) entry.State.Phase = "ready";
         }
@@ -632,7 +761,8 @@ public sealed class UserSpaceFolderIndexes : IDisposable
         catch (OperationCanceledException) { return false; }
         try
         {
-            if (!paused)
+            if (paused) entry.StopMerging();
+            else
             {
                 lock (entry.State) { entry.Meta.Paused = false; entry.State.Paused = false; }
                 // the old one is not disposed: a PDF read may still be linking its token right now
@@ -1161,11 +1291,16 @@ public sealed class UserSpaceFolderIndexes : IDisposable
             state.Folder = state.Connected ? External(state.Folder, volumes)
                 : entry.Meta.LastMountPath.Length > 0 ? entry.Meta.LastMountPath : entry.Meta.VolumeLabel;
             state.VolumeLabel = entry.Meta.VolumeLabel ?? "";
+            state.IsHebrewBooks = UserSpaceFolderIndexLocations.Of(entry.Meta) == UserSpaceFolderIndexLocations.HebrewBooks;
             status.Indexes.Add(state);
         }
         lock (_gate)
-            foreach ((string folder, string directory, string error) in _unopenable)
-                status.Indexes.Add(new UserSpaceFolderIndexState { Folder = folder.Length > 0 ? folder : directory, Phase = "failed", Error = error });
+            foreach ((string folder, string directory, string location, string error) in _unopenable)
+                status.Indexes.Add(new UserSpaceFolderIndexState
+                {
+                    Folder = folder.Length > 0 ? folder : directory, Phase = "failed", Error = error,
+                    IsHebrewBooks = location == UserSpaceFolderIndexLocations.HebrewBooks,
+                });
         return status;
     }
 
@@ -1226,6 +1361,10 @@ public sealed class UserSpaceFolderIndexes : IDisposable
         DropFileReads();
         DetachSet();
         foreach (UserSpaceFolderIndexEntry entry in entries) UserSpaceIndex.AttachTo(entry.Engine.Index, Array.Empty<UserSpaceIndex>());
-        foreach (UserSpaceFolderIndexEntry entry in entries) entry.Engine.Dispose();
+        foreach (UserSpaceFolderIndexEntry entry in entries)
+        {
+            entry.CloseWriter();   // its gate is held above
+            entry.Engine.Dispose();
+        }
     }
 }

@@ -618,6 +618,17 @@ h1::after {
   .windowed-scroller-bar {
   opacity: 0;
 }
+/* Reading views (class `reading-scroller` on their WindowedScroller): a hidden bar's gutter looks like
+   a wider margin on its side, so the text is centred in the whole pane, not beside the gutter. The
+   viewport keeps its width and moves half a bar over the gutter: nothing wraps again on a toggle. The
+   bar stays above it, in place, so it still shows and works while scrolling. */
+:root.scrollbars-hidden .windowed-scroller:not(.is-horizontal) > .reading-scroller {
+  margin-inline: var(--hidden-scrollbar-shift, 0px) calc(-1 * var(--hidden-scrollbar-shift, 0px));
+}
+:root.scrollbars-hidden .reading-scroller ~ .windowed-scroller-main-bar {
+  position: relative;
+  z-index: 3;
+}
 
 /* Thin scrollbars — opt-in via the .toc-thin-scroll class. Named for the TOC, which
    was the first caller; the setup-wizard step cards use it too. Standard properties
@@ -778,4 +789,27 @@ html.is-reorder-dragging * {
   right: var(--app-overlay-right, 0px);
   bottom: var(--app-overlay-bottom, 0px);
   left: var(--app-overlay-left, 0px);
+}
+
+/* Boxes of background work at the window's bottom corner (composables/statusStack.ts). */
+.status-stack {
+  position: fixed;
+  z-index: 9000;
+  bottom: 16px;
+  inset-inline-start: 16px;
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+}
+.status-box {
+  box-sizing: border-box;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
 }

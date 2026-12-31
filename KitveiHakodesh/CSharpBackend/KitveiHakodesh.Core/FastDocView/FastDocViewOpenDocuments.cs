@@ -51,10 +51,8 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
     public FastDocViewSummary Open(string validatedPath, string? openId = null, CancellationToken cancellation = default)
     {
         using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        bool isRegistered = !string.IsNullOrEmpty(openId) && _pendingOpens.TryAdd(openId!, source);
-        if (isRegistered && WasCancelledEarly(openId!)) source.Cancel();   // the cancel arrived before this open registered
         string id;
-        try { id = _documents.Open(validatedPath, cancellation: source.Token); }
+        try { id = Cancellable(openId, source, () => _documents.Open(validatedPath, cancellation: source.Token)); }
         // CancelOpen stopped it (the page left; not the caller's own token): an answer, not a failure - the page asked for it
         catch (OperationCanceledException) when (source.IsCancellationRequested && !cancellation.IsCancellationRequested)
         {
@@ -63,10 +61,6 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
         catch (Exception exception) when (exception is not OperationCanceledException && FastDocViewOpenFailedException.CodeOf(exception) is { } code)
         {
             throw new FastDocViewOpenFailedException(code, exception.Message, exception);
-        }
-        finally
-        {
-            if (isRegistered) _pendingOpens.TryRemove(openId!, out _);
         }
         return Use(id, document =>
         {
@@ -88,6 +82,7 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
                 Title = (document as global::FastDocView.IWordDocumentWithTitle)?.DocumentTitle,
                 Sections = sections,
                 SectionsVersion = 1,
+                FileStamp = (document as global::FastDocView.Docx.DocxWindowedDocument)?.FileStamp,
             };
         });
     }
@@ -143,22 +138,26 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
 
     /// <summary>The blocks and the copy's version they were read at, in one step under its lock.</summary>
     public FastDocViewBlocks Blocks(string documentId, int first, int count) =>
-        Use(documentId, document =>
+        Use(documentId, document => RenderBlocks(document, _versions.GetValueOrDefault(documentId), first, count));
+
+    /// <summary>The blocks as the page draws them, read under the document's lock; <paramref name="version"/>: the edits they hold.</summary>
+    private static FastDocViewBlocks RenderBlocks(IWordWindowedDocument document, int version, int first, int count)
+    {
+        int start = Math.Max(0, first);
+        int clampedCount = Math.Clamp(count, 0, MaxBlocksPerRequest);
+        var blocks = new List<FastDocViewBlock>(clampedCount);
+        foreach (WordDocumentBlockHtml block in document.RenderBlocksForDisplay(start, clampedCount, withNoteBodies: false))
         {
-            int start = Math.Max(0, first);
-            int clampedCount = Math.Clamp(count, 0, MaxBlocksPerRequest);
-            var blocks = new List<FastDocViewBlock>(clampedCount);
-            foreach (WordDocumentBlockHtml block in document.RenderBlocksForDisplay(start, clampedCount, withNoteBodies: false))
-            {
-                // The notes' KEYS only (kind, number, label): the page reads note HTML through its notes cache (Notes), shared
-                // by the notes pane, the reference tooltip and the Pages view - never sent twice.
-                var notes = new List<FastDocViewNote>(block.Notes.Count);
-                foreach (WordDocumentNoteHtml note in block.Notes)
-                    notes.Add(new FastDocViewNote { Kind = NoteKindName(note.Kind), Number = note.Number, Label = note.Label, Provisional = note.IsProvisional });
-                blocks.Add(new FastDocViewBlock { Index = block.BlockIndex, Kind = BlockKindName(block.Kind), Html = block.Html, Notes = notes, Provisional = block.IsProvisional });
-            }
-            return new FastDocViewBlocks { Version = _versions.GetValueOrDefault(documentId), BlockCount = document.BlockCount, Blocks = blocks };
-        });
+            // The notes' KEYS only (kind, number, label): the page reads note HTML through its notes cache (Notes), shared
+            // by the notes pane, the reference tooltip and the Pages view - never sent twice.
+            var notes = new List<FastDocViewNote>(block.Notes.Count);
+            foreach (WordDocumentNoteHtml note in block.Notes)
+                notes.Add(new FastDocViewNote { Kind = NoteKindName(note.Kind), Number = note.Number, Label = note.Label, Provisional = note.IsProvisional });
+            blocks.Add(new FastDocViewBlock { Index = block.BlockIndex, Kind = BlockKindName(block.Kind), Html = block.Html, Notes = notes, Provisional = block.IsProvisional,
+                List = block.ListId, Levels = block.ListLevels, ReadsOtherBlocks = block.ReadsOtherBlocks, ShowsCounter = block.ShowsCounter });
+        }
+        return new FastDocViewBlocks { Version = version, BlockCount = document.BlockCount, Blocks = blocks };
+    }
 
     /// <summary>Notes [first, first + count) of the document's note references (body order) - the notes pane's own
     /// windows over every note, each note read on its own (never the notes part); clamped to the notes known so far.</summary>
@@ -168,7 +167,7 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
             IReadOnlyList<WordDocumentNoteHtml> rendered = document.RenderNotesForDisplay(Math.Max(0, first), Math.Clamp(count, 0, MaxBlocksPerRequest));
             var notes = new List<FastDocViewNote>(rendered.Count);
             foreach (WordDocumentNoteHtml note in rendered)
-                notes.Add(new FastDocViewNote { Kind = NoteKindName(note.Kind), Number = note.Number, Label = note.Label, Html = note.Html, Provisional = note.IsProvisional });
+                notes.Add(new FastDocViewNote { Kind = NoteKindName(note.Kind), Number = note.Number, Label = note.Label, Html = note.Html, Provisional = note.IsProvisional, ReadsOtherBlocks = note.ReadsOtherBlocks });
             return notes;
         });
 
@@ -337,17 +336,6 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
             : null;
     }
 
-    /// <summary>The page breaks the producer saved (.docx / .odt; empty for the others): index-time data.</summary>
-    public List<FastDocViewPageAnchor> PageAnchors(string documentId) =>
-        Use(documentId, document =>
-        {
-            var anchors = new List<FastDocViewPageAnchor>();
-            if (document is IWordDocumentWithPageAnchors anchored)
-                foreach (WordDocumentPageAnchor anchor in anchored.PageAnchors)
-                    anchors.Add(new FastDocViewPageAnchor { BlockIndex = anchor.BlockIndex, IsAtBlockStart = anchor.IsAtBlockStart, PageIndex = anchor.PageIndex });
-            return anchors;
-        });
-
     /// <summary>The saved page index of the Pages view for this file as it is now (same path, size and write time) and this
     /// paginator version; empty when there is none. Kept in the lines index's cache folder, beside the app.</summary>
     public FastDocViewPagedLayoutResult PagedLayoutLoad(string documentId, string key) =>
@@ -495,9 +483,19 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
         _versions.TryRemove(documentId, out _);
         _compiledQueries.TryRemove(documentId, out _);
         _documents.Close(documentId);
+        StopWatching(documentId);
     }
 
-    /// <summary>Stops the open the page started with <paramref name="openId"/>, if it is still running. False when none is.</summary>
+    /// <summary>Runs work the page can stop by <paramref name="id"/> (<see cref="CancelOpen"/>): an open, a Replace All.</summary>
+    private T Cancellable<T>(string? id, CancellationTokenSource source, Func<T> work)
+    {
+        bool isRegistered = !string.IsNullOrEmpty(id) && _pendingOpens.TryAdd(id!, source);
+        if (isRegistered && WasCancelledEarly(id!)) source.Cancel();   // the cancel arrived before this registered
+        try { return work(); }
+        finally { if (isRegistered) _pendingOpens.TryRemove(id!, out _); }
+    }
+
+    /// <summary>Stops the open or the Replace All the page started with <paramref name="openId"/>, if it is still running. False when none is.</summary>
     public bool CancelOpen(string openId)
     {
         if (string.IsNullOrEmpty(openId)) return false;
@@ -583,5 +581,6 @@ public sealed partial class FastDocViewOpenDocuments : IDisposable
         WordDocumentBlockRenderGuard.BlockRenderFailed -= OnBlockRenderFailed;
         WaitForOriginals();
         _documents.Dispose();
+        DisposeSavedAsHistory();
     }
 }

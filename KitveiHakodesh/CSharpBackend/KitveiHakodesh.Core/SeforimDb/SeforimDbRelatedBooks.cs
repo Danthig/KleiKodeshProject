@@ -72,12 +72,13 @@ namespace KitveiHakodesh.Core.SeforimDb
 
         public RelatedBooksList GetRelatedBooks(int bookId)
         {
-            // A book of an extra library: its links are per line (external_link), with no book-level
-            // relations to list; its id means nothing in this file.
-            if (bookId >= SeforimDbLibraryId.SmallIdBand) return new RelatedBooksList();
+            // A book of an extra library: the same list, read from that library's own file (its own
+            // link / connection_type / category tables) and lifted into the global id space.
+            if (bookId >= SeforimDbLibraryId.SmallIdBand) return GetRelatedBooksOfAdditionalLibrary(bookId);
             bool withTreeOrders = EnsureBookTreeOrder();   // before the read: it may write the companion file
             bool storedPairs = RelatedBookPairsReady();     // never waits: starts the build, reads live meanwhile
             using var db = OpenReadSession();
+            if (storedPairs && RelatedBookPairsEmbedded) db.StoredRelatedPairsSchema = "main";
             db.UseStoredRelatedPairs = storedPairs;
             var typeNames = db.ReadConnectionTypeNames();
             var dependantTypeIds = DependantTypeIds(typeNames);
@@ -143,8 +144,8 @@ namespace KitveiHakodesh.Core.SeforimDb
         internal const string ParallelWorksLabel =
             "\u05D7\u05D9\u05D1\u05D5\u05E8\u05D9\u05DD \u05DE\u05E7\u05D1\u05D9\u05DC\u05D9\u05DD";
 
-        /// <summary>The dropdown's sections: the open book's groups by category, then one section
-        /// per base text with that text's commentaries.</summary>
+        /// <summary>The dropdown's sections: the open book's base texts, its parallel works, its other
+        /// groups by category, then one section per base text with that text's commentaries.</summary>
         private static RelatedBooksList BuildSections(
             int bookId, List<StaticGroup> ownGroups, List<(int BookId, string Title)> parallelBooks, List<int> sourceIds,
             Dictionary<int, List<StaticGroup>> sourceGroups, Dictionary<int, List<int>> memberBases)
@@ -171,12 +172,14 @@ namespace KitveiHakodesh.Core.SeforimDb
                 });
             }
 
-            // Parallel works next, unless already listed above.
+            // Parallel works go right after the base texts (first when there are none). Filled last:
+            // a book already in one of the open book's own groups stays there.
             var parallelSection = new RelatedBooksSection { Label = ParallelWorksLabel };
             foreach (var (id, title) in parallelBooks)
                 if (seen.Add(id))
                     parallelSection.Books.Add(new RelatedBook { BookId = id, Title = CommentaryDisplayTitle(title) });
-            sections.Add(parallelSection);
+            bool hasBaseTexts = ownGroups.Count > 0 && ownGroups[0].PrimaryType == "SOURCE";
+            sections.Insert(hasBaseTexts ? 1 : 0, parallelSection);
 
             // The base texts' commentaries come after the open book's own groups: only the
             // open book's own commentaries lead the list.

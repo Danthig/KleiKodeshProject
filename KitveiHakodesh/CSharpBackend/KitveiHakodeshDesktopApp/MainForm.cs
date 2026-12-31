@@ -55,6 +55,11 @@ namespace KitveiHakodeshDesktopApp
         /// <summary>The calendar launched on its own: only the calendar's window shows at start.</summary>
         internal bool StartsWithCalendarOnly { get; set; }
 
+        /// <summary>
+        /// Launched to open a workspace: the last session's picture is not shown at start, it may be another workspace's.
+        /// </summary>
+        internal bool StartsWithWorkspace { get; private set; }
+
         /// <summary>The window of this page the reader worked in last (a file or link opens there).</summary>
         internal PageWindowForm LastActiveWindow { get; set; }
 
@@ -135,12 +140,21 @@ namespace KitveiHakodeshDesktopApp
             HostLink link = HostLink.TryParse(request);
             DailyLearningLink dailyLearning;
             RecentLocationLink recent;
+            WorkspaceLink workspace;
+            PdfLink pdf;
             if (link != null)
                 _viewer.OpenBookFromHost(link);
             else if ((dailyLearning = DailyLearningLink.TryParse(request)) != null)
                 _viewer.OpenDailyLearningFromHost(dailyLearning);
             else if ((recent = RecentLocationLink.TryParse(request)) != null)
                 _viewer.OpenRecentLocationFromHost(recent);
+            else if ((workspace = WorkspaceLink.TryParse(request)) != null)
+            {
+                StartsWithWorkspace = true;
+                _viewer.SwitchWorkspaceFromHost(workspace);
+            }
+            else if ((pdf = PdfLink.TryParse(request) ?? PdfLink.TryParseArgument(request)) != null)
+                _viewer.OpenPdfFromHost(pdf);
             else if (System.IO.File.Exists(request))
                 _viewer.OpenFileFromPath(request);
         }

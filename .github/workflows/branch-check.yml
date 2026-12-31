@@ -5,8 +5,17 @@ on:
   push:
     branches: ['check/**']
   workflow_dispatch:
+    inputs:
+      selftest_rounds:
+        description: 'The selftests this many times, every one of them must pass (to find a failure that comes and goes)'
+        default: '1'
+# a newer run of a wip branch takes the place of the one still running
+concurrency:
+  group: branch-check-${{ startsWith(github.ref, 'refs/heads/wip/') && github.ref || github.run_id }}
+  cancel-in-progress: true
+# Two jobs side by side: neither needs anything of the other's.
 jobs:
-  check:
+  service:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -20,30 +29,39 @@ jobs:
       # beside them: the Visual C++ runtime ships app-local (root CLAUDE.md, "Native DLLs ship beside the app").
       - name: Native DLLs ship their runtime (Debug output)
         run: python -I -X utf8 .github/scripts/check_native_imports.py KitveiHakodesh/CSharpBackend/KitveiHakodeshService/bin/Debug
-      # Quick selftests on synthetic files (seconds): user notes shared with Otzaria, library-switch merge, semantic catalog parity with the engine's Dart reader.
-      - name: User notes selftests
-        shell: bash
+      - name: Build the selftests
+        if: ${{ !cancelled() }}   # a DLL's missing import must not hide these
+        run: dotnet build KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -c Debug -v q -nologo
+      # Seconds each, on synthetic files; which ones, and what they check, in the script.
+      - name: Selftests, side by side
+        if: ${{ !cancelled() }}
+        timeout-minutes: 40
+        run: python -I -X utf8 .github/scripts/run_service_selftests.py KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests/bin/Debug/net10.0-windows10.0.19041.0 ${{ inputs.selftest_rounds || '1' }}
+
+      # The installed service is SYSTEM, the user's own hbsearch.exe must never be: the same start, done by SYSTEM (a scheduled task).
+      - name: The DT search runs with the user's rights
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
         run: |
-          dotnet run -c Debug --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --otzaria-notes-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --userdb-carryover-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --shared-data-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --line-phrase-selftest KitveiHakodesh/vue-frontend/src/utils/searchPhrase.cases.json
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --semantic-pack-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --combined-search-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --semantic-catalog-parity
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --fastdocview-replace-undo-selftest
-      # The full-text index on small synthetic libraries: book order, scopes, notes books, the index folder shared
-      # with a second process (the engine's update lock, a reset in place, another library's commit, read-only), and
-      # Otzaria's index used for Otzaria's library (same lines as the own index, windows for shown rows only, updates).
-      - name: Full-text index selftests
-        if: ${{ !cancelled() }}   # independent of the step above: its failure must not hide these
-        shell: bash
-        run: |
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --index-order-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --fts-scope-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --notesbook-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --fts-shared-selftest
-          dotnet run -c Debug --no-build --project KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -- --otzaria-index-selftest
+          $exe = Resolve-Path 'KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests/bin/Debug/net10.0-windows10.0.19041.0/KitveiHakodeshService.Tests.exe'
+          $said = "$env:PUBLIC\dt-search-as-user.txt"
+          $action = New-ScheduledTaskAction -Execute $exe -Argument "--dt-search-as-user-selftest --expect-system --out `"$said`""
+          Register-ScheduledTask -TaskName DtSearchAsUser -Action $action -User SYSTEM -RunLevel Highest -Force | Out-Null
+          Start-ScheduledTask -TaskName DtSearchAsUser
+          foreach ($i in 1..90) { Start-Sleep 1; if ((Test-Path $said) -and (Select-String -Quiet -Path $said -Pattern 'selftest: (PASS|\d+ FAILED)')) { break } }
+          if (-not (Test-Path $said)) { Get-ScheduledTaskInfo DtSearchAsUser | Format-List; throw 'the selftest did not run' }
+          Get-Content $said
+          if (-not (Select-String -Quiet -Path $said -Pattern 'selftest: PASS')) { throw 'the DT search selftest failed' }
+
+  # On Linux: no test of it asks the system (paths in them are text, no process, no platform), and its runner is there and done sooner.
+  # The page is built and run on Windows by the live tests and the release.
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - name: Type check the frontend
@@ -52,11 +70,11 @@ jobs:
           npm ci --no-audit --no-fund
           npm run type-check
       - name: Unit tests of the frontend (vitest)
+        if: ${{ !cancelled() }}   # a type error must not hide a failing test
         working-directory: KitveiHakodesh/vue-frontend
         run: npm test
       # The word-delete Unicode tables are generated from ICU's data at a pinned revision: regenerated, they must match.
       - name: Unicode word-break tables match their generator
-        shell: bash
         run: |
-          python KitveiHakodesh/vue-frontend/scripts/gen-unicode-word-break.py
+          python3 KitveiHakodesh/vue-frontend/scripts/gen-unicode-word-break.py
           git diff --exit-code -- KitveiHakodesh/vue-frontend/src/features/fast-doc-view/unicodeWordBreak.ts

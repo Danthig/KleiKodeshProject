@@ -20,13 +20,17 @@
  *     another mode or does not follow the book (useCommentaryPanelSource)
  *   - which book's commentaries it shows: the book's own, or another book linked to it
  *     (its "book" tab; useLinkedCommentaryBook)
+ *   - whether it shows the commentators' list or one commentary as a whole book
+ *     (its single mode; useSingleCommentary)
  *
  * That is what makes the two panels genuinely independent views of one line.
  */
 import type { CommentaryUserAnnotations } from './commentaryUserAnnotations'
 import { reactive, ref, computed, shallowReactive, shallowRef, watch } from 'vue'
 import { useBookViewStore } from '@/stores/bookViewStore'
+import type { ReaderSearchOptions } from '@/composables/useReaderSearchOptions'
 import { useCommentarySearch } from './useCommentarySearch'
+import { usePanelSearch } from './usePanelSearch'
 import { useCommentaryRender } from './useCommentaryRender'
 import type { CommentaryPanelInputs } from './useCommentary'
 import { logged } from '@/utils/errorLog'
@@ -34,6 +38,7 @@ import { commentaryCheckFilterOf, commentaryScopeKey } from './uncheckedCommenta
 import { usePinnedCommentary } from '../useBookViewPinnedCommentary'
 import { useCommentaryPanelDetach } from './useCommentaryPanelDetach'
 import { useCommentaryPanelSource, type LiveCommentarySource } from './useCommentaryPanelSource'
+import { useSingleCommentary } from './useSingleCommentary'
 import { useCommentarySyncMode } from './useCommentarySyncMode'
 import { createLinkedCommentaryBook, type LinkedCommentaryBook } from './useLinkedCommentaryBook'
 import { useBookViewCommentaryPanel } from '../useBookViewCommentaryPanel'
@@ -105,6 +110,8 @@ export interface SharedCommentaryDeps extends LiveCommentarySource {
   getNotesForLine: (lineId: number) => Note[]
   getWordLinkAnchorsForLine: (lineId: number) => WordLinkAnchor[]
   getLineNotesForLine: (lineId: number) => LineNote[]
+  /** The search options of the view's search bar, read by the panels' searches too. */
+  searchOptions: ReaderSearchOptions
   /** The book's title while its scanned daf is shown (the panels leave out the commentaries printed on it), else null. */
   scannedDafBookTitle: () => string | null
 }
@@ -139,6 +146,9 @@ export function useCommentaryPanelSlot(
     filterOpen: () => false,
   })
 
+  // One commentary as a whole book instead of the list (useSingleCommentary, below, follows it).
+  const isSingle = ref(false)
+
   // The other book this panel shows the commentaries of; null = the book itself.
   const linked = shallowRef<LinkedCommentaryBook | null>(null)
 
@@ -155,7 +165,7 @@ export function useCommentaryPanelSlot(
   // told to stop following the book.
   const detachment = useCommentaryPanelDetach(slot)
   const { syncMode, setSyncMode } = useCommentarySyncMode(slot)
-  const source = useCommentaryPanelSource(slot, shared.bookId, shared, detachment.followsBook, syncMode, panel.commentaryVisible, inputs, linked)
+  const source = useCommentaryPanelSource(slot, shared.bookId, shared, detachment.followsBook, syncMode, panel.commentaryVisible, inputs, linked, () => !isSingle.value)
 
   /**
    * Shows the commentaries of another book in this panel, or (null, or the book itself) of
@@ -248,7 +258,7 @@ export function useCommentaryPanelSlot(
 
   // Per panel: the render cache is keyed partly by the active search query, and
   // the two panels search independently - one shared cache would thrash.
-  const { commentaryFontPx, renderContent, trimRenderCache, setCurrentMark, annotationOffsetLengthOf } = useCommentaryRender(
+  const { commentaryFontPx, renderContent, trimRenderCache, setCurrentMark, annotationOffsetLengthOf, shownContentOf } = useCommentaryRender(
     () => groupsForDisplay.value,
     getCommentaryZoom,
     shared.getHighlightsForLine,
@@ -256,17 +266,47 @@ export function useCommentaryPanelSlot(
     shared.getWordLinkAnchorsForLine,
     shared.getLineNotesForLine,
     // read at render time, when the search below exists
-    () => search.highlightWords.value,
+    () => listSearch.highlightWords.value,
   )
 
-  const search = useCommentarySearch(
+  const listSearch = useCommentarySearch(
     () => visibleGroups.value,
+    { readQuery: (text) => shared.searchOptions.read(text), version: () => shared.searchOptions.version.value },
     () => viewRef()?.topVisibleFlatIndex ?? 0,
     () => source.data.listArgs(),
   )
 
+  // ── One commentary as a whole book ──────────────────────────────────────────
+  const single = useSingleCommentary({
+    isOn: isSingle,
+    visible: panel.commentaryVisible,
+    pinned: pinnedCommentaryGroup,
+    isPinSettled: () => isPinKnown.value,
+    pinExplicitly,
+    anchor: () => {
+      const lineId = source.commentaryLineId.value
+      const anchorBookId = linked.value?.bookId ?? shared.bookId
+      return lineId != null && anchorBookId != null ? { bookId: anchorBookId, lineId } : null
+    },
+    readerPlace: () => (linked.value ? null : shared.topLine?.() ?? shared.hostLine?.() ?? null),
+    commentaries: source.staticFilter,
+    openingLineIds: shared.sync.openingLineIds,
+    searchOptions: shared.searchOptions,
+  })
+
+  /** The toolbar's button: the commentators' list, or the one being read as a whole book. */
+  function toggleSingle() {
+    // The list opens on the commentator just read, not at the row it was left on.
+    panel.commentaryScrollIndex.value = null
+    panel.commentaryScrollOffset.value = null
+    isSingle.value = !isSingle.value
+  }
+
+  const search = usePanelSearch(isSingle, listSearch, single.search, () => single.bookId.value)
+
   return {
     slot,
+    searchOptions: shared.searchOptions,
     scopeKey,
     treeState,
     liveBookIds,
@@ -282,6 +322,8 @@ export function useCommentaryPanelSlot(
     hasOwnBook: shared.bookId != null,
     syncMode,
     setSyncMode,
+    single,
+    toggleSingle,
     source,
     pinnedCommentaryGroup,
     restorePin,
@@ -293,6 +335,7 @@ export function useCommentaryPanelSlot(
     renderContent,
     trimRenderCache,
     annotationOffsetLengthOf,
+    shownContentOf,
     setCurrentMark,
     search,
     visible: panel.commentaryVisible,

@@ -35,7 +35,8 @@ import { addinDisplayTitle } from '@/features/local-file-search/otzariaAddins'
 import { useDropdownClose } from '@/composables/useDropdownClose'
 import { useDropdownViewportFit } from '@/composables/useDropdownViewportFit'
 import { useAppShellPane } from '@/composables/useAppShellPane'
-import { openLocalFile, triggerHbDownload, hasNativeChromeTabs } from '@/webview-host/bridge'
+import { openLocalFile, triggerHbDownload } from '@/webview-host/bridge'
+import { hasTabStrip } from '@/webview-host/tabMode'
 import { useLocalFileStore } from '@/stores/localFileStore'
 import { useTabStore, type Tab } from '@/stores/tabStore'
 import { sortedByRecency } from '@/stores/recentLocations'
@@ -77,7 +78,16 @@ const initialPathRef = computed(() => addressBarPath(openedTab.value))
 const initialLocationRef = computed(() => locationPath(openedTab.value))
 const searchQuery = ref(initialPathRef.value)
 const searchTerm = ref('')
-watch(initialPathRef, (now, before) => { if (searchQuery.value === before) searchQuery.value = now })
+// New text drops the selection, so a focused field is selected whole again, as Chromium's address
+// bar does (omnibox_view_views.cc OmniboxViewViews::Update: RevertAll, then SelectAll when focused).
+watch(initialPathRef, (now, before) => {
+  if (searchQuery.value !== before) return
+  searchQuery.value = now
+  void nextTick(() => {
+    const input = inputRef.value
+    if (input && input.ownerDocument.activeElement === input && searchQuery.value === now) input.select()
+  })
+})
 watch(searchQuery, (v) => { searchTerm.value = v === initialPathRef.value ? '' : v })
 const wrapperRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -182,13 +192,13 @@ function onClearAllLocations() {
 }
 
 // Tooltip text for the dismiss buttons names the key that does the same, as bound now:
-//   Native strip host  — the tab keys close real tabs, so the history-aware close is pages.close / pages.closeAll
-//   VSTO + dev         — the tab keys do the history-aware close too (one tab by construction)
+//   With a tab strip   — the tab keys close real tabs, so the history-aware close is pages.close / pages.closeAll
+//   Single tab mode    — the tab keys do the history-aware close too (one tab by construction)
 const shortcuts = useShortcutsStore()
 const removeLocationTitle = computed(() =>
-  t('layout.removeFromHistory', { key: shortcuts.textFor(hasNativeChromeTabs ? 'pages.close' : 'tabs.close') }))
+  t('layout.removeFromHistory', { key: shortcuts.textFor(hasTabStrip() ? 'pages.close' : 'tabs.close') }))
 const clearAllLocationsTitle = computed(() =>
-  t('layout.clearHistory', { key: shortcuts.textFor(hasNativeChromeTabs ? 'pages.closeAll' : 'tabs.closeAll') }))
+  t('layout.clearHistory', { key: shortcuts.textFor(hasTabStrip() ? 'pages.closeAll' : 'tabs.closeAll') }))
 
 // ── Dropdown anchor (positioned under the field, like the home page) ──────────
 // Width rule: on a narrow ("android-width") shell the dropdown fills the whole

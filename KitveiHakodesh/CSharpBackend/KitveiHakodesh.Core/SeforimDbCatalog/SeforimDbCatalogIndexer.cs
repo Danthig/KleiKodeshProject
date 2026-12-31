@@ -20,16 +20,10 @@ namespace KitveiHakodesh.Core.SeforimDbCatalog;
 ///   - Search is contains-all: per query token, a MUST over (path OR catalog OR
 ///     author), plus ה-prefix and חסר/מלא skeleton variants found in the actual
 ///     indexed vocabulary (see VariantIndex — ported from the Vue frontend's
-///     book-catalog search, always active) and, only as a last-resort fallback when
-///     the exact search finds nothing, fuzzy terms on catalog/author. No
-///     scoring, no boosting, no phrase/proximity/wildcard queries, and results are
-///     NEVER capped.
-///   - Ordering ignores relevance scores entirely: Level ascending (book title = 0,
-///     then TOC depth), then TreeOrder ascending (catalog tree order, then the
-///     original TOC order within the book). Nothing else affects ordering.
-///   - After ordering, each book's each TOC structure (per literal block) is truncated
-///     to its shallowest matched level: a shallower hit is the more accurate address,
-///     so the deeper ones under it are dropped (see Search).
+///     book-catalog search, always active) and, when few rows are found, fuzzy terms on
+///     catalog/author. Results are NEVER capped.
+///   - Which rows a better row of the same book already says, and the order of the rest, are the
+///     rules of SeforimDbCatalogOrder.cs, carried out by the engine inside the one search.
 ///
 /// SEARCH-WHILE-BUILDING: there is ONE in-place index directory. A rebuild closes the old
 /// index (paged results dropped, searches in flight waited for), recreates it and commits as
@@ -73,7 +67,7 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
     private const string FieldTitleLength = "titleLength";   // chars of the book title at the head of "fullTocPath"
     private const string FieldLevelDv = "levelSortKey";          // numeric doc-values (sort key)
     private const string FieldTreeOrderDv = "treeOrderSortKey";  // numeric doc-values (sort key)
-    private const string FieldStructureDv = "tocStructureId";    // numeric doc-values (truncation group)
+    private const string FieldStructureDv = "tocStructureId";    // numeric doc-values (each table of contents on its own when repeats are left out)
     // Search-side data computed here so no search builds a table off the reader:
     private const string FieldVariantSkeleton = "variantSkeleton";   // every indexed word as "skeleton + U+0001 + word" (spelling-variant lookup)
     private const string FieldBookTitle = "bookTitleWords";           // level 0 only: the title's words (title ranking, "query names the book")
@@ -82,16 +76,16 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
     private const string FieldMainWorkDv = "mainWorkValue";           // every row: its book's MainWork tier (2 base text, 1 own work, 0 commentary/targum)
     private const string FieldBookIdDv = "bookIdValue";               // every row: book id as doc-values (per-book grouping; the title search reads level 0)
     private const string FieldBookTitleWordCountDv = "bookTitleWordCount"; // level 0 only: title word count WITH repeats (the title-length ranking key)
-    private const string FieldQuotedKey = "quotedAbbreviationKey";    // every row: every quoted acronym key the stored texts carry, one untokenized term each (QuotedFormMatch)
+    private const string FieldQuotedKey = "quotedAbbreviationKey";    // every row: every quoted acronym key the stored texts carry, one untokenized term each
     /// <summary>Every row: 1 when the row right above it (its TOC parent, same structure; the book's
     /// title row for a regular level-1 row) is itself indexed. The search's survivor filter
     /// (SeforimDbCatalogSearcher.SurvivorFilter) reads it.</summary>
     private const string FieldParentIndexed = "parentIndexed";
     /// <summary>Level 1+: the path words the row adds to its parent's path words (the survivor filter).</summary>
     private const string FieldAddedWords = "addedWords";
-    private const string FieldLeafWords = "leafWords";                // level 1+ only: the entry's own (last) segment's words (LeafCovered)
+    private const string FieldLeafWords = "leafWords";                // level 1+ only: the entry's own (last) segment's words
     private const string FieldLeafDistinctWordsDv = "leafDistinctWords"; // level 1+ only: distinct leaf word count
-    private const string FieldLeafAddsTitleWordDv = "leafAddsTitleWord"; // level 1+ only: 1 when the leaf has a word the title lacks (LeafAddsWord)
+    private const string FieldLeafAddsTitleWordDv = "leafAddsTitleWord"; // level 1+ only: 1 when the leaf has a word the title lacks
     private const string FieldCategoryAncestor = "categoryAncestor";  // every category id from the book's own up to the root (untokenized, stored; scope filter)
     internal const string VariantSkeletonField = FieldVariantSkeleton;
     internal const char SkeletonSeparator = '\u0001';
@@ -225,7 +219,9 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
     // v34: the index moves from Lucene to the search engine's documents API (same fields, plus
     //      docSeq; the DB hash is the final commit's payload, no ver file).
     // v38: the "query names the book" word count also leaves out "al" (issue #440).
-    public const string IndexFormatVersion = "v38";
+    // v39: a root has only what it adds to the book's title (SeforimDbTitleRoot), and the headings of an
+    //      alternative TOC stay: parashat Bereshit in the book Bereshit.
+    public const string IndexFormatVersion = "v39";
 
     /// <summary>Fingerprint of the seforim DB the index answers for — the shared
     /// <see cref="SeforimDbContentFingerprint"/>, prefixed with this index's format version so a
@@ -452,6 +448,7 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
         // address a book through its shelf: "תנך בראשית", "שלחן ערוך אורח חיים סימן ב"
         // for a book like פרי מגדים whose title carries neither שלחן nor ערוך.
         var catalogPathByBook = ComputeCatalogPaths(categoryList, books);
+        AddRootNames(session, bookId => bookId, catalogPathByBook);   // the names its TOC gives the book, too
         // Every category id above each book, its own first — the scope filter's field.
         var ancestorsByBook = ComputeCategoryAncestors(categoryList, books);
 
@@ -617,6 +614,7 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
                 var chain = graph.ChainIds(library.Slot, book.CategoryId);
                 ancestorsByBook[globalId] = chain == null ? [] : chain.AsEnumerable().Reverse().ToArray();   // own folder first, as for main books
             }
+            AddRootNames(session, bookId => SeforimDbLibraryId.ToGlobalSmall(library.Slot, bookId), catalogPathByBook);
         }
     }
 
@@ -671,7 +669,7 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
             int[] categoryAncestors = ancestorsByBook.GetValueOrDefault(book.Id, []);
 
             // The book's TOC entries (chapters), root-stripped, with resolved paths.
-            var rows = StripTitleRoots(LoadTocRowsForBook(session, book.Id), book.Title, book.Id);
+            var rows = StripTitleRoots(LoadTocRowsForBook(session, book.Id), book.Title);
             var byId = rows.ToDictionary(r => r.Id);
             var chainCache = new Dictionary<int, (string Path, int Level)>();
             (string Path, int Level) GetChain(TocRow row)
@@ -769,8 +767,8 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
     }
 
 
-    /// <summary>Index one TOC tree (regular or alt): title-variant roots are dropped
-    /// from the PATHS (display only — "בראשית / בראשית / פרק א" would be noise), then
+    /// <summary>Index one TOC tree (regular or alt): the book's name is taken
+    /// out of the roots ("בראשית / בראשית / פרק א" would be noise), then
     /// each entry gets a doc with its full path, its depth as Level, and the next
     /// per-book sequence number as TreeOrder. <paramref name="catalogPath"/> is folded
     /// into SearchText only — never into the display path.</summary>
@@ -779,7 +777,7 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
         (int Id, string Title, int CategoryId, string? Authors) book,
         Func<int, long> treeOrder, string catalogPath, int[] categoryAncestors, int structureId, Dictionary<int, int> mainWorkByBook)
     {
-        rows = StripTitleRoots(rows, book.Title, book.Id);
+        rows = structureId == RegularTocStructureId ? StripTitleRoots(rows, book.Title) : StripAlternativeTitleRoot(rows, book.Title);
         rows = ExpandDafAmudim(rows);
         var byId = rows.ToDictionary(r => r.Id);
         ResolveLinelessParents(rows);
@@ -906,22 +904,59 @@ public sealed partial class SeforimDbCatalogIndex : IDisposable
     private static string JoinNonEmpty(string a, string? b) =>
         string.IsNullOrWhiteSpace(b) ? a : a + " " + b;
 
-    /// <summary>Remove root TOC entries whose text is a title variant of the book title,
-    /// re-parenting their children (the paths would just repeat the title).</summary>
-    private static List<TocRow> StripTitleRoots(List<TocRow> rows, string bookTitle, int bookId)
-    {
-        if (string.IsNullOrEmpty(bookTitle) || rows.Count == 0) return rows;
-        var rootIds = new HashSet<int>();
-        foreach (var r in rows)
-            if (r.ParentId is null && SeforimDbCatalogTextNormalizer.IsTitleRepeat(bookTitle, r.Text))
-                rootIds.Add(r.Id);
-        if (rootIds.Count == 0) return rows;
+    private static readonly char[] WordSeparators = [' ', '-', '\u2013', '\u05BE', ':', ',', '.'];
 
+    /// <summary>A root that StripTitleRoots removes or shortens may write the book's name with words the title lacks
+    /// ("Sefer", "Rabbenu" with a yod): they go with the book's catalog path, searched and never shown.</summary>
+    private static void AddRootNames(SeforimDbQueries.ScanSession session, Func<int, int> globalId, Dictionary<int, string> catalogPathByBook)
+    {
+        foreach (var (bookId, title, root) in session.ReadCatalogIndexTocRootsUnlikeTitle())
+        {
+            string added = SeforimDbTitleRoot.AddedToTitle(title, root);
+            if (added == root) continue;
+            // Not what the root keeps: "part 1" of one root would match the entries of "part 2" as well.
+            string name = string.Join(" ", root.Split(WordSeparators).Except(added.Split(WordSeparators)));
+            int id = globalId(bookId);
+            catalogPathByBook[id] = JoinNonEmpty(catalogPathByBook.GetValueOrDefault(id, ""), name);
+        }
+    }
+
+    /// <summary>Take the book's name out of the roots of its TOC (SeforimDbTitleRoot): a root that adds nothing
+    /// to the title is removed, with a heading under it that is the name once more, and what is under them moves
+    /// up; one that adds something keeps only that.</summary>
+    private static List<TocRow> StripTitleRoots(List<TocRow> rows, string bookTitle)
+    {
+        Dictionary<int, string>? removedRoots = null;   // id -> text
+        foreach (var r in rows)
+        {
+            if (r.ParentId is not null) continue;
+            string added = SeforimDbTitleRoot.AddedToTitle(bookTitle, r.Text);
+            if (added == "") (removedRoots ??= []).Add(r.Id, r.Text);
+            else r.Text = added;
+        }
+        if (removedRoots is null) return rows;
+        var removed = new HashSet<int>(removedRoots.Keys);
+        foreach (var r in rows)
+            if (r.ParentId is { } pid && removedRoots.TryGetValue(pid, out string? root) && SeforimDbTitleRoot.IsNameAgain(r.Text, root, bookTitle))
+                removed.Add(r.Id);
+        return WithoutRoots(rows, removed);
+    }
+
+    /// <summary>The roots of an alternative TOC are headings of their own (parashat Bereshit in the book Bereshit,
+    /// the perek Sukkah in masechet Sukkah), so they stay. Only a single root that is the title itself is removed.</summary>
+    private static List<TocRow> StripAlternativeTitleRoot(List<TocRow> rows, string bookTitle)
+    {
+        var roots = rows.Where(r => r.ParentId is null).Take(2).ToList();
+        return roots.Count == 1 && roots[0].Text == bookTitle ? WithoutRoots(rows, [roots[0].Id]) : rows;
+    }
+
+    private static List<TocRow> WithoutRoots(List<TocRow> rows, HashSet<int> removed)
+    {
         var result = new List<TocRow>(rows.Count);
         foreach (var r in rows)
         {
-            if (rootIds.Contains(r.Id)) continue;
-            if (r.ParentId is { } pid && rootIds.Contains(pid)) r.ParentId = null;
+            if (removed.Contains(r.Id)) continue;
+            if (r.ParentId is { } pid && removed.Contains(pid)) r.ParentId = null;
             result.Add(r);
         }
         return result;

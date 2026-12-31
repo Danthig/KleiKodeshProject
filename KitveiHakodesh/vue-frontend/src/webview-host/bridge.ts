@@ -9,7 +9,7 @@
 import { openServiceSetupFailure, type OpenServiceSetupResult } from './openServiceSetupResult'
 import { hasHostBridge, emitWebviewEvent } from './seforimDb'
 import { opensInFastDocView } from '@/utils/fastDocViewFiles'
-import { serviceCall, serviceCallVoid, serviceStream } from './serviceClient'
+import { serviceCall, serviceCallVoid, serviceStream, type ServiceCallOptions } from './serviceClient'
 import { ServiceUnavailableError, isPersistentReason } from './serviceAvailability'
 import { showToast } from '@/composables/useToast'
 import { hostDiagLog } from './hostDiagLog'
@@ -35,24 +35,31 @@ declare global {
 export const isVstoEnvironment = window.__webviewIsVsto === true
 
 /**
+ * Dev browser only, off by default: `?tabs` in the address (localhost:5173/?tabs) gives the page the desktop app's
+ * tab strip, so tab switches can be tried without the desktop app. What only the app's window can do (docking a
+ * dragged tab, the caption buttons) is not there.
+ */
+export const hasDevTabs = import.meta.env.DEV && !hasHostBridge && new URLSearchParams(window.location.search).has('tabs')
+
+/**
  * True where a destination page must take over the current tab instead of opening
  * its own: the VSTO task pane (one tab visible, nowhere for a new one to go) and
  * the dev browser, which mirrors that behaviour so the task-pane path is what we
  * exercise day to day.
  */
-export const navigatesDestinationsInPlace = isVstoEnvironment || !hasHostBridge
+export const navigatesDestinationsInPlace = isVstoEnvironment || (!hasHostBridge && !hasDevTabs)
 
 /**
  * True only when a native chrome tab strip (FluentChromeTabsForm) is actually
  * present to mirror the tabs — i.e. the standalone/demo WebView2 host, not the
  * VSTO task pane and not the dev browser. This is the exact condition under which
  * initTabMirror() wires up the strip, so UI that delegates to the native strip
- * (e.g. the Ctrl+T tab list) can gate on the same flag.
+ * (e.g. the Ctrl+Shift+A tab list) can gate on the same flag.
  *
  * The dev browser has no strip, so it must behave like VSTO (Vue-owned tab list) — which
- * hasHostBridge already excludes, since dev has no bridge channel.
+ * hasHostBridge already excludes, since dev has no bridge channel. The exception is `?tabs` (hasDevTabs).
  */
-export const hasNativeChromeTabs = hasHostBridge && !isVstoEnvironment
+export const hasNativeChromeTabs = (hasHostBridge && !isVstoEnvironment) || hasDevTabs
 
 function action<T>(name: string, args?: object): Promise<T> {
   if (typeof window.__webviewAction !== 'function')
@@ -65,8 +72,8 @@ function action<T>(name: string, args?: object): Promise<T> {
  * dev browser the KitveiHakodesh service (running as the user) does. Same op name and args on
  * both sides, so callers never branch on the mode.
  */
-function desktopOp<T>(name: string, args: object = {}): Promise<T> {
-  return typeof window.__webviewAction === 'function' ? action<T>(name, args) : serviceCall<T>(name, args)
+export function desktopOp<T>(name: string, args: object = {}, signal?: AbortSignal, options?: ServiceCallOptions): Promise<T> {
+  return typeof window.__webviewAction === 'function' ? action<T>(name, args) : serviceCall<T>(name, args, signal, options)
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -334,7 +341,7 @@ export async function deleteNotebookFile(folder: string, filePath: string, perma
  * Hosted: the C# host writes (`writePdfTail`, bytes as base64). Dev: the service op.
  * Returns an error message, or null when written.
  */
-export async function writePdfTail(filePath: string, offset: number, tail: Uint8Array, anchor: Uint8Array, length: number): Promise<string | null> {
+export async function writePdfTail(filePath: string, offset: number, tail: Uint8Array, anchor: Uint8Array, length: number, clearReadOnly = false): Promise<string | null> {
   try {
     const r =
       typeof window.__webviewAction !== 'function'
@@ -344,6 +351,7 @@ export async function writePdfTail(filePath: string, offset: number, tail: Uint8
             tail: new Uint8Array(tail),
             anchor: new Uint8Array(anchor),
             length,
+            clearReadOnly,
           })
         : await action<{ ok?: boolean; error?: string }>('writePdfTail', {
             filePath,
@@ -351,22 +359,27 @@ export async function writePdfTail(filePath: string, offset: number, tail: Uint8
             tail: bytesToBase64(tail),
             anchor: bytesToBase64(anchor),
             length,
+            clearReadOnly,
           })
     return r?.ok ? null : r?.error || 'write failed'
   } catch (e) {
-    return String(e)
+    return e instanceof Error ? e.message : String(e) // the app's bridge throws the host's error: callers compare its text
   }
 }
 
-export async function writePdfFile(filePath: string, bytes: Uint8Array): Promise<string | null> {
+/** The error of writePdfTail / writePdfFile for a file marked read-only in Windows (Core PdfReadOnlyMark):
+ *  nothing was written. `clearReadOnly` = the reader agreed to take the mark off. */
+export const PDF_READ_ONLY = 'read-only'
+
+export async function writePdfFile(filePath: string, bytes: Uint8Array, clearReadOnly = false): Promise<string | null> {
   try {
     const r =
       typeof window.__webviewAction !== 'function'
-        ? await serviceCall<{ ok?: boolean; error?: string }>('writePdfFile', { path: filePath, bytes: new Uint8Array(bytes) })
-        : await action<{ ok?: boolean; error?: string }>('writePdfFile', { filePath, bytes: bytesToBase64(bytes) })
+        ? await serviceCall<{ ok?: boolean; error?: string }>('writePdfFile', { path: filePath, bytes: new Uint8Array(bytes), clearReadOnly })
+        : await action<{ ok?: boolean; error?: string }>('writePdfFile', { filePath, bytes: bytesToBase64(bytes), clearReadOnly })
     return r?.ok ? null : r?.error || 'write failed'
   } catch (e) {
-    return String(e)
+    return e instanceof Error ? e.message : String(e) // the app's bridge throws the host's error: callers compare its text
   }
 }
 
@@ -468,6 +481,16 @@ export async function openUrlInSystemBrowser(url: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/**
+ * "Create log file" (settings, report a problem): the host asks where to save, then writes one text file with
+ * the versions and the recent logs, the page's console errors among them. Null when the user cancelled.
+ */
+export async function saveProblemLog(appVersion?: string): Promise<string | null> {
+  if (typeof window.__webviewAction !== 'function') throw new Error('The logs are saved by the desktop app; the dev browser has no host')
+  const res = await action<{ filePath?: string; cancelled?: boolean }>('saveProblemLog', { appVersion })
+  return res.filePath ?? null
 }
 
 /**
@@ -597,7 +620,9 @@ export interface AppResetChoices {
   deleteNotes: boolean
   /** Remove the added libraries from the list (their files stay on disk). */
   removeLibraries: boolean
-  /** Put the full-text index back in its default folder beside the app. */
+  /** Delete every search index (library, catalog, files, UserSpace, HebrewBooks) and build it again. */
+  deleteIndexes: boolean
+  /** Put the search indexes back in their default folder beside the app. */
   defaultIndexFolder: boolean
 }
 
@@ -621,6 +646,13 @@ async function applyAppResetChoices(choices: AppResetChoices): Promise<void> {
       )
     }
   }
+  if (choices.defaultIndexFolder) {
+    for (const location of ['userSpace', 'hebrewBooks'] as const) {
+      // No timeout: a move to another drive takes long, and the service restart below would cut it off for good
+      const moved = await folderIndexSetLocation(location, '').catch(logged('bridge: folderIndexSetLocation', null))
+      if (moved?.moveError) console.error(`[bridge] reset: moving the ${location} indexes:`, moved.moveError)
+    }
+  }
   // Last: it restarts the service too (the index moves to the default folder at its start).
   if (choices.defaultIndexFolder) {
     await withTimeout(serviceCall('setFtsIndexFolder', { path: '' }).catch(logged('bridge: setFtsIndexFolder')), RESET_STEP_TIMEOUT_MS)
@@ -636,7 +668,14 @@ export async function resetHostApp(choices: AppResetChoices): Promise<void> {
   // at 1s, so ~77s), and postRpc re-enters discovery on each of its own 6 attempts — minutes,
   // not seconds. As the first awaited step here, that one line stalled the entire reset and
   // then failed, with nothing shown — the "reset does nothing" report.
-  await withTimeout(resetCatalogTocIndex(), RESET_STEP_TIMEOUT_MS)
+  if (choices.deleteIndexes) {
+    await withTimeout(resetCatalogTocIndex(), RESET_STEP_TIMEOUT_MS)
+    for (const location of ['userSpace', 'hebrewBooks'] as const) {
+      // No timeout: it returns once the old indexes are deleted, which the service restart below must not cut off
+      const error = await folderIndexReset(location).catch(logged('bridge: folderIndexReset', null))
+      if (error) console.error(`[bridge] reset: the ${location} indexes:`, error)
+    }
+  }
 
   if (typeof window.__webviewAction !== 'function') {
     // Dev: the C# host doesn't exist, so reset the indexes through the service, then reload.
@@ -644,8 +683,10 @@ export async function resetHostApp(choices: AppResetChoices): Promise<void> {
     // and the whole kitvei-hakodesh.* localStorage namespace before calling this. A raw
     // localStorage.clear() used to sit here, which both duplicated that work and reached
     // outside the app's namespace.
-    await serviceCall('ftsResetIndex').catch(logged('bridge: serviceCall'))
-    await serviceCall('resetDocumentLocatorIndex').catch(logged('bridge: serviceCall'))
+    if (choices.deleteIndexes) {
+      await serviceCall('ftsResetIndex').catch(logged('bridge: serviceCall'))
+      await serviceCall('resetDocumentLocatorIndex').catch(logged('bridge: serviceCall'))
+    }
     // The excluded folders live in a file beside the file index, which no index wipe touches.
     // Before clearSeforimDbPath: that call restarts the service.
     await setExcludedFolders([]).catch(logged('bridge: setExcludedFolders'))
@@ -684,8 +725,10 @@ export async function resetHostApp(choices: AppResetChoices): Promise<void> {
   // can observe a half-wiped state. Do not add a fourth step here assuming a shared queue.
   // The service owns every index and data setting in both runtimes; only the host-side
   // window and theme settings are still the WebView2 host's to reset.
-  await withTimeout(serviceCall('ftsResetIndex'), RESET_STEP_TIMEOUT_MS)
-  await withTimeout(serviceCall('resetDocumentLocatorIndex'), RESET_STEP_TIMEOUT_MS)
+  if (choices.deleteIndexes) {
+    await withTimeout(serviceCall('ftsResetIndex'), RESET_STEP_TIMEOUT_MS)
+    await withTimeout(serviceCall('resetDocumentLocatorIndex'), RESET_STEP_TIMEOUT_MS)
+  }
   // The excluded folders live in a file beside the file index, which no index wipe touches.
   // Before clearSeforimDbPath: that call restarts the service.
   await withTimeout(setExcludedFolders([]), RESET_STEP_TIMEOUT_MS)
@@ -972,6 +1015,8 @@ export type FolderIndexState = {
   fmSidecarProblem: string
   /** False while the folder's drive is not connected: its files are hidden, not deleted. */
   connected?: boolean
+  /** The HebrewBooks folder's own index: that page's, not one of the user space's. */
+  isHebrewBooks?: boolean
   /** The user paused this index: no building until resumed. */
   paused?: boolean
 }
@@ -1088,6 +1133,11 @@ export async function folderIndexSetLocation(location: FolderIndexLocationKind, 
   return serviceCall('userSpaceFolderIndexSetLocation', { location, folder })
 }
 
+/** Deletes the place's indexes and builds them again in the background; '' or what went wrong, one line per index. */
+export async function folderIndexReset(location: FolderIndexLocationKind): Promise<string> {
+  return serviceCall('userSpaceFolderIndexReset', { location })
+}
+
 export async function folderIndexStatus(): Promise<FolderIndexStatus> {
   return serviceCall<FolderIndexStatus>('userSpaceFolderIndexStatus', {})
 }
@@ -1109,6 +1159,22 @@ export function folderIndexSearchStream(options: FolderIndexSearchOptions, folde
 
 /** The user's DT search (hbsearch.exe, Core HebrewBooksDtSearchHost): exe ("" = the installed service's) and library ("" = found by hbsearch). */
 export type HebrewBooksDtSearchConfig = { exePath: string; dataRoot: string }
+/** hbsearch's switches, each for the whole query (Core HebrewBooksDtSearchSwitches). */
+export type HebrewBooksDtSearchSwitches = {
+  spelling: boolean
+  gematria: boolean
+  numberGender: boolean
+  aramaic: boolean
+  abbreviations: boolean
+  skipPersonal: boolean
+  sort: 'hitcount' | 'bookname' | 'author' | 'place' | 'year' | 'id'
+}
+/** A DT search: where, its switches, and the same search in our own query language (for the opened book). */
+export type HebrewBooksDtSearchRequest = HebrewBooksDtSearchConfig & {
+  switches: HebrewBooksDtSearchSwitches
+  bookQuery: string
+  bookDistance: number
+}
 export type HebrewBooksDtSearchStatus = {
   installedExePath: string
   exePath: string
@@ -1118,6 +1184,8 @@ export type HebrewBooksDtSearchStatus = {
   warmingUp: boolean
   reason: string
   dataRoot: string
+  /** This hbsearch waits for a one-time Windows permission (`hebrewBooksDtSearchAllowPort`). */
+  needsPortPermission: boolean
   error: string
 }
 
@@ -1126,14 +1194,27 @@ export async function hebrewBooksDtSearchStatus(config: HebrewBooksDtSearchConfi
   return serviceCall('hebrewBooksDtSearchStatus', { config, start })
 }
 
+/** Asks Windows, once, for the port HebrewBooks' own hbsearch needs (an administrator's consent); false = declined. */
+export async function hebrewBooksDtSearchAllowPort(): Promise<boolean> {
+  return !(await serviceCall<{ cancelled: boolean }>('hebrewBooksDtSearchAllowPort', {})).cancelled
+}
+
 /** Stops our own copy of hbsearch.exe (the installed service is never touched). */
 export async function hebrewBooksDtSearchStop(): Promise<void> {
   await serviceCall('hebrewBooksDtSearchStop', {})
 }
 
-/** The HebrewBooks search through the DT search: frames shaped as `folderIndexSearchStream`'s (a PDF page hit per book). */
-export function hebrewBooksDtSearchStream(config: HebrewBooksDtSearchConfig, options: FolderIndexSearchOptions, signal?: AbortSignal): AsyncGenerator<FolderIndexSearchFrame, void, void> {
-  return serviceStream<FolderIndexSearchFrame>('hebrewBooksDtSearchStream', { config, options }, signal)
+/** The HebrewBooks search through the DT search: frames shaped as `folderIndexSearchStream`'s (a PDF page hit per book, its page 0:
+ *  `hebrewBooksDtSearchHitPage` tells it). */
+export function hebrewBooksDtSearchStream(request: HebrewBooksDtSearchRequest, options: FolderIndexSearchOptions, signal?: AbortSignal): AsyncGenerator<FolderIndexSearchFrame, void, void> {
+  return serviceStream<FolderIndexSearchFrame>('hebrewBooksDtSearchStream', dtSearchArgs(request, options), signal)
+}
+const dtSearchArgs = ({ exePath, dataRoot, switches }: HebrewBooksDtSearchRequest, options: FolderIndexSearchOptions) =>
+  ({ config: { exePath, dataRoot }, switches, options })
+
+/** The page of a found book's first hit (1-based; 0 = not known) and the hit's word positions on it. hbsearch answers one book at a time. */
+export async function hebrewBooksDtSearchHitPage(request: HebrewBooksDtSearchRequest, options: FolderIndexSearchOptions, path: string, signal?: AbortSignal): Promise<{ page: number; positions: number[] }> {
+  return serviceCall('hebrewBooksDtSearchHitPage', { search: dtSearchArgs(request, options), path, bookQuery: request.bookQuery, bookDistance: request.bookDistance }, signal)
 }
 
 /** The user picks hbsearch.exe (only picks: the page saves it); null = cancelled. */
@@ -1565,13 +1646,13 @@ export function notifyTabsChanged(snapshot: TabsSnapshot): void {
  * half, a new window). Fire-and-forget.
  */
 export function reportTabDrag(windowKey: string, tabId: string, phase: 'started' | 'moved' | 'returned' | 'cancelled' | 'dropped'): void {
-  if (!hasNativeChromeTabs) return
+  if (!hasNativeChromeTabs || hasDevTabs) return
   action('tabDrag', { windowKey, tabId, phase }).catch(logged('bridge: tabDrag'))
 }
 
 /** The strip's tab midpoints (device px from the page's left edge, strip order), for tabs dropped onto it from elsewhere. */
 export function reportStripLayout(windowKey: string, midpoints: number[], rtl: boolean): void {
-  if (!hasNativeChromeTabs) return
+  if (!hasNativeChromeTabs || hasDevTabs) return
   action('stripLayout', { windowKey, midpoints, rtl }).catch(logged('bridge: stripLayout'))
 }
 
@@ -1585,11 +1666,49 @@ export interface CaptionArea {
   onLeft: boolean
 }
 
+/**
+ * The desktop app, before a reload into another workspace: gives it the layout that workspace's windows were
+ * left in (null: none saved), and returns the layout of the windows open now (AppViewer.SwapWindowLayout).
+ */
+export async function swapWindowLayout(next: string | null): Promise<string> {
+  return (await action<{ current?: string }>('swapWindowLayout', { next })).current ?? ''
+}
+
+/**
+ * The desktop app, started into another workspace than it was closed in: its waiting windows become those of `next`
+ * (null: none saved, one window stays), and the layout it was closed with is returned (AppViewer.SwapStartupLayout).
+ */
+export async function swapStartupLayout(next: string | null): Promise<string> {
+  return (await action<{ current?: string }>('swapStartupLayout', { next })).current ?? ''
+}
+
+/** The desktop app brings this app window to the front (AppViewer.RaiseAppWindow); nothing elsewhere. */
+export async function raiseAppWindow(windowKey: string): Promise<void> {
+  if (window.__khsPageHost) await action('raiseAppWindow', { windowKey })
+}
+
 /** Every app window's caption-button corner the host knows (a page that loads late asks once). */
 export async function getCaptionAreas(): Promise<CaptionArea[]> {
   if (!hasNativeChromeTabs) return []
+  // A browser window has no caption buttons of its own in the page: no corner to leave free.
+  if (hasDevTabs) return [{ windowKey: '', width: 0, height: 32, maximized: false, onLeft: false }]
   const reply = (await action('captionAreas', {})) as { areas?: CaptionArea[] } | null
   return reply?.areas ?? []
+}
+
+/**
+ * A small picture of part of an app window as it is drawn now, for the tab strip's hover card: `area` in
+ * fractions of the page, `width` x `height` the picture's own pixels. Null when the window cannot be captured.
+ */
+export async function captureTabPreview(
+  windowKey: string,
+  area: { x: number; y: number; w: number; h: number },
+  width: number,
+  height: number,
+): Promise<string | null> {
+  if (!hasNativeChromeTabs) return null
+  const reply = (await action('captureTabPreview', { windowKey, ...area, width, height })) as { image?: string } | null
+  return reply?.image || null
 }
 
 /**
@@ -1603,7 +1722,7 @@ export function notifyTabIcons(icons: { key: string; png: string }[]): void {
   action('tabIcons', { icons }).catch(logged('bridge: action'))
 }
 
-/** One item of the taskbar jump list (desktop app): a home page history entry. */
+/** One item of the taskbar jump list (desktop app): a home page history entry or a workspace. */
 export interface TaskbarJumpListItem {
   id: string
   title: string
@@ -1616,9 +1735,9 @@ export interface TaskbarJumpListItem {
  * Sends the taskbar jump list to the host. The reply names the icon keys the host has no
  * saved .ico for yet - only those need drawing (sendTaskbarJumpListIcons).
  */
-export async function sendTaskbarJumpList(category: string, items: TaskbarJumpListItem[]): Promise<string[]> {
+export async function sendTaskbarJumpList(items: TaskbarJumpListItem[], workspaces: TaskbarJumpListItem[]): Promise<string[]> {
   if (typeof window.__webviewAction !== 'function') return []
-  const reply = (await action('taskbarJumpList', { category, items })) as { missingIcons?: string[] } | null
+  const reply = (await action('taskbarJumpList', { items, workspaces })) as { missingIcons?: string[] } | null
   return reply?.missingIcons ?? []
 }
 
@@ -1630,9 +1749,9 @@ export function sendTaskbarJumpListIcons(icons: { key: string; pngs: string[] }[
 
 /** How fetching a HebrewBooks PDF ended - `url` when it can be shown, else the reason. */
 export type HbPdfFetchResult =
-  | { url: string; /** The PDF on disk (the service's copy), when it has one. */ path?: string; cancelled?: undefined; notFound?: undefined; noInternet?: undefined; error?: undefined }
-  | { url?: undefined; cancelled: true; notFound?: undefined; noInternet?: undefined; error?: undefined }
-  | { url?: undefined; cancelled?: undefined; notFound: boolean; noInternet: boolean; error?: string }
+  | { url: string; /** The PDF on disk (the service's copy), when it has one. */ path?: string; cancelled?: undefined; notFound?: undefined; noInternet?: undefined; stalled?: undefined; error?: undefined }
+  | { url?: undefined; cancelled: true; notFound?: undefined; noInternet?: undefined; stalled?: undefined; error?: undefined }
+  | { url?: undefined; cancelled?: undefined; notFound: boolean; noInternet: boolean; stalled?: boolean; error?: string }
 
 /**
  * Fetches a HebrewBooks PDF (local folder, then cache, then download) and resolves to a URL
@@ -1651,6 +1770,7 @@ export async function fetchHbPdfUrl(
       path?: string
       notFound?: boolean
       noInternet?: boolean
+      stalled?: boolean
       cancelled?: boolean
       error?: string
       detail?: string
@@ -1663,7 +1783,7 @@ export async function fetchHbPdfUrl(
 ${r?.detail || r?.error || JSON.stringify(r)}`)
     // Anything else carries the service's reason (HTTP status, disk error with the folder,
     // invalid id) so the caller can show it instead of failing silently.
-    return { notFound: !!r?.notFound, noInternet: !!r?.noInternet, error: r?.error || undefined }
+    return { notFound: !!r?.notFound, noInternet: !!r?.noInternet, stalled: !!r?.stalled, error: r?.error || undefined }
   } catch (e) {
     console.error(`[hb-download] book ${bookId} threw:`, e)
     const noInternet = !navigator.onLine
@@ -1696,13 +1816,15 @@ export function triggerHbDownload(
       emitWebviewEvent({ event: 'hbPdfReady', url: result.url, path: result.path, bookId, bookTitle, tabId })
     } else if (result.cancelled) {
       // The tab was already reset, nothing to show.
-      emitWebviewEvent({ event: 'hbPdfCancelled', tabId, cancelled: true })
+      emitWebviewEvent({ event: 'hbPdfCancelled', tabId, bookId, cancelled: true })
     } else {
       emitWebviewEvent({
         event: 'hbPdfCancelled',
         tabId,
+        bookId,
         notFound: result.notFound,
         noInternet: result.noInternet,
+        stalled: result.stalled,
         error: result.error,
       })
     }
@@ -2136,10 +2258,38 @@ async function setDbPathRetryingWhileUnavailable(path: string): Promise<void> {
  * Persist a typed seforim DB path. The service writes the registry value and restarts
  * itself; throws when the file doesn't exist.
  */
-export async function setDbPath(path: string): Promise<void> {
+export async function setDbPath(path: string): Promise<string> {
   const res = await serviceCall<{ path: string; error?: string; instanceId?: string }>('setSeforimDbPath', { path })
   if (res.error) throw new Error(res.error)
   switchedFromInstanceId = res.instanceId ?? null
+  return res.path
+}
+
+/** Saves the library in use as the user's own choice; nothing restarts. */
+export async function keepDbPath(): Promise<void> {
+  try {
+    await serviceCall('keepSeforimDbPath')
+  } catch (err) {
+    console.error('[bridge] keepDbPath failed:', err)
+  }
+}
+
+/** A library found on this computer (Core SeforimDbFoundLibraries). */
+export interface FoundSeforimLibrary {
+  app: 'otzaria' | 'zayit' | 'pardes' | 'own'
+  path: string
+  /** The library in use now. */
+  current: boolean
+}
+
+/** The libraries found on this computer; empty when the service cannot say. */
+export async function listSeforimLibraries(): Promise<FoundSeforimLibrary[]> {
+  try {
+    return (await serviceCall<{ libraries?: FoundSeforimLibrary[] }>('listSeforimLibraries')).libraries ?? []
+  } catch (err) {
+    console.error('[bridge] listSeforimLibraries failed:', err)
+    return []
+  }
 }
 
 /**
@@ -2304,13 +2454,28 @@ export async function checkForUpdateNow(): Promise<UpdateStatus | null> {
 }
 
 /**
- * Ask the service to start the downloaded installer (as the user, no arguments). The
+ * Ask the service to check for an even newer release (downloading it first, so this can take
+ * MINUTES) and then start the newest downloaded installer (as the user, no arguments). The
  * installer itself asks to close Word and the app. Returns false when it could not start.
  */
 export async function installReadyUpdate(): Promise<boolean> {
   try {
     const reply = await serviceCall<{ ok?: boolean }>('installUpdate')
     return reply?.ok === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * While `installReadyUpdate` still checks for or downloads an even newer release: stop waiting and
+ * open the installer already downloaded. That call then answers. Nothing when none runs.
+ * False when the service could not be asked (the install goes on waiting).
+ */
+export async function installUpdateWithoutWaiting(): Promise<boolean> {
+  try {
+    await serviceCall('installUpdateWithoutWaiting')
+    return true
   } catch {
     return false
   }

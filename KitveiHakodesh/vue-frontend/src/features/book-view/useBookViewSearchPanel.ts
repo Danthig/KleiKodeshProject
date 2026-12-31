@@ -1,3 +1,4 @@
+import { selectedTextWithoutSeifLabels } from './lines/seifLabel'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 /**
  * Search panel state and navigation for the book view.
@@ -29,6 +30,8 @@ type CommentarySearch = {
   currentMatchIdx: import('vue').Ref<number>
   currentMatchFlatIndex: import('vue').Ref<number>
   currentMatchOccurrence: import('vue').Ref<number>
+  /** Which text is searched (usePanelSearch). */
+  searchedText: import('vue').Ref<number | null | undefined>
   gotoNearestMatch?: (direction: 'forward' | 'backward') => void
   next: () => void
   prev: () => void
@@ -65,6 +68,8 @@ export function useBookViewSearchPanel(
   hasOwnFindBar: (slot: CommentarySlot) => boolean = () => false,
   /** The reader changed the search text (typed, emptied, filled from a selection) or moved the search to another panel. */
   onReaderChange: () => void = () => {},
+  /** Changes when the search options do: the next step starts from the reader's place, as after a new query. */
+  optionsVersion: () => number = () => 0,
 ) {
   const hostWindow = useHostWindow()
   const searchVisible = ref(false)
@@ -95,6 +100,14 @@ export function useBookViewSearchPanel(
   // cursor (topVisibleFlatIndex), so a commentary scroll needs no signal here.
   watch(userScrollTick, () => {
     searchNavigationState.content = false
+  })
+
+  // A panel that shows another text (its single mode, another commentary) is searched afresh.
+  for (const slot of COMMENTARY_SLOTS)
+    watch(commentarySearches[slot].searchedText, () => { searchNavigationState[searchModeForSlot(slot)] = false })
+
+  watch(optionsVersion, () => {
+    for (const mode of Object.keys(searchNavigationState) as SearchMode[]) searchNavigationState[mode] = false
   })
 
   const activeSearch = computed(() => searchForMode(searchMode.value))
@@ -130,7 +143,7 @@ export function useBookViewSearchPanel(
 
   /**
    * Which commentary panel the selection/caret is inside, or null for the book text.
-   * Every panel renders a CommentaryView, so the slot comes from the data attribute
+   * Every panel's view (CommentaryView, SingleCommentaryView) looks alike here, so the slot comes from the data attribute
    * each one stamps on its root rather than from the shared `.commentary-view` class.
    */
   function selectionCommentarySlot(): CommentarySlot | null {
@@ -147,7 +160,7 @@ export function useBookViewSearchPanel(
     const sel = hostWindow.getSelection()
     if (!sel || sel.isCollapsed) return ''
     if (!selectionAnchorElement()?.closest('.lines-content, .commentary-view')) return ''
-    return removeDiacriticsForSearch(sel.toString())
+    return removeDiacriticsForSearch(selectedTextWithoutSeifLabels(sel))
       .replace(/[^\p{L}\p{N}\s"״-]+/gu, ' ')
       .replace(/(?<![\p{L}\p{N}])["״-]+|["״-]+(?![\p{L}\p{N}])/gu, ' ')
       .replace(/\s+/g, ' ')

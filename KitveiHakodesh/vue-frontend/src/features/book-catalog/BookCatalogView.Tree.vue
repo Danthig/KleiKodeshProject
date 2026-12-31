@@ -10,6 +10,8 @@ import { useResizeObserver } from '@vueuse/core'
 import { useFolderReorder } from './useFolderReorder'
 import BookGlyph from '@/components/BookGlyph.vue'
 import FolderGlyph from '@/components/FolderGlyph.vue'
+import AddGlyph from '@/components/AddGlyph.vue'
+import { documentIcon } from '@/utils/documentIcons'
 import type { CategoryNode, LocalFileItem } from '@/features/book-catalog/bookCatalogTree'
 import { fileIcon, fileTitle, fileTooltip } from './fsItemFileIcon'
 import FileRowSide from './FileRowSide.vue'
@@ -29,6 +31,12 @@ const props = defineProps<{
   path: CategoryNode[]
   /** UserSpace only: which folders carry a remove action (its roots). */
   canRemove?: (node: CategoryNode) => boolean
+  /** Which folders can be dragged to another place (UserSpace's roots, the catalog's top shelves). */
+  canMove?: (node: CategoryNode) => boolean
+  /** UserSpace only: which folders offer to be indexed for content search. */
+  canIndex?: (node: CategoryNode) => boolean
+  /** UserSpace's top level only: a last item that adds a folder, with this title and tooltip. */
+  addItem?: { title: string; tooltip: string }
   /** Folder picker: folders only, and a click on one also picks it (pickFolder). */
   foldersOnly?: boolean
 }>()
@@ -42,12 +50,18 @@ const emit = defineEmits<{
   collapseFolder: [CategoryNode]
   /** UserSpace only: the remove action on a folder that canRemove allows. */
   removeFolder: [CategoryNode]
-  /** UserSpace only: a root dragged onto another root's place. */
+  /** UserSpace only: the index action on a folder that canIndex allows. */
+  indexFolder: [CategoryNode]
+  /** A folder that canMove allows, dragged onto another one's place. */
   moveFolder: [CategoryNode, CategoryNode]
+  /** UserSpace only: the add item was chosen. */
+  addFolder: []
   /** foldersOnly: the clicked folder's chain from the root (root first). */
   pickFolder: [CategoryNode[]]
 }>()
-const reorder = useFolderReorder(() => props.canRemove, (from, to) => emit('moveFolder', from, to))
+const reorder = useFolderReorder(() => props.canMove, (from, to) => emit('moveFolder', from, to))
+/** The side bar's own icon of the personal files' text search. */
+const INDEX_ICON = documentIcon('userSpaceSearch').icon20
 
 // parent = the index of the row's folder row (-1 at the top), for the sticky path headers.
 type TreeRow = { uid: string; level: number; parent: number } & (
@@ -91,7 +105,11 @@ const rows = computed((): TreeRow[] => {
   return out
 })
 
+// The add item stands after the last row, so its index is rows.length.
+const itemCount = () => rows.value.length + (props.addItem ? 1 : 0)
+
 function activateIndex(index: number, openInNewTab = false) {
+  if (props.addItem && index === rows.value.length) return emit('addFolder')
   const row = rows.value[index]
   if (!row) return
   if (row.kind === 'folder') {
@@ -171,7 +189,7 @@ function getTooltip(row: TreeRow) {
 // search input, which forwards its keydown here. Enter on a folder unfolds it,
 // Enter on a book opens it. Nothing here may take focus.
 const { activeIndex: focusedIndex, onKeydown } = useInputListNavigation({
-  getCount: () => rows.value.length,
+  getCount: itemCount,
   onActivate: activateIndex,
   containerElement: scrollEl,
 })
@@ -216,7 +234,7 @@ watch(
 defineExpose({
   onSearchInputKeydown: (event: KeyboardEvent) => onKeydown(event),
   highlightFirst: () => {
-    if (rows.value.length) focusedIndex.value = 0
+    if (itemCount()) focusedIndex.value = 0
   },
   /** Folds every shelf back up and returns to the top — the bar's home button. */
   reset: () => {
@@ -240,7 +258,7 @@ function selectRow(index: number, event?: MouseEvent) {
 </script>
 
 <template>
-  <p v-if="!rows.length" class="empty">{{ $t('bookCatalog.noItems') }}</p>
+  <p v-if="!rows.length && !addItem" class="empty">{{ $t('bookCatalog.noItems') }}</p>
   <div v-else ref="scrollEl" class="scroller" @scroll.passive="onScroll">
     <div v-if="stuck.length" class="sticky-path" :style="{ marginBottom: `-${stuck.length * rowHeight}px` }">
       <div
@@ -291,7 +309,7 @@ function selectRow(index: number, event?: MouseEvent) {
         <span class="title" data-testid="tree-title">{{ getTitle(row) }}</span>
         <FileRowSide v-if="row.kind === 'file'" :file="row.file" :active="focusedIndex === index" />
         <span
-          v-if="row.kind === 'folder' && canRemove?.(row.node)"
+          v-if="row.kind === 'folder' && canMove?.(row.node)"
           class="row-move"
           data-testid="tree-move"
           :title="$t('userSpace.moveRoot')"
@@ -299,6 +317,18 @@ function selectRow(index: number, event?: MouseEvent) {
         >
           <IconArrowMove20Regular />
         </span>
+        <button
+          v-if="row.kind === 'folder' && canIndex?.(row.node)"
+          type="button"
+          class="row-index"
+          data-testid="index-folder"
+          tabindex="-1"
+          :title="$t('userSpace.folderIndex.activate')"
+          @mousedown.prevent
+          @click.stop="emit('indexFolder', row.node)"
+        >
+          <component :is="INDEX_ICON" />
+        </button>
         <button
           v-if="row.kind === 'folder' && canRemove?.(row.node)"
           type="button"
@@ -311,6 +341,20 @@ function selectRow(index: number, event?: MouseEvent) {
         >
           <IconDelete16Regular />
         </button>
+      </div>
+      <div
+        v-if="addItem"
+        class="fs-item"
+        data-nav-item
+        data-testid="add-folder-item"
+        :class="{ 'is-focused': focusedIndex === rows.length }"
+        :title="addItem.tooltip"
+        @mousedown.prevent
+        @click="selectRow(rows.length)"
+      >
+        <span class="chevron" />
+        <span class="icon"><AddGlyph /></span>
+        <span class="title">{{ addItem.title }}</span>
       </div>
     </div>
   </div>
@@ -389,6 +433,7 @@ function selectRow(index: number, event?: MouseEvent) {
 }
 /* UserSpace roots: move and remove, shown on hover or keyboard highlight. */
 .row-move,
+.row-index,
 .row-remove {
   display: flex;
   align-items: center;
@@ -410,10 +455,12 @@ function selectRow(index: number, event?: MouseEvent) {
 .row-remove {
   margin-inline-start: auto;
 }
-.row-move + .row-remove {
+.row-move + .row-remove,
+.row-index + .row-remove {
   margin-inline-start: 0;
 }
-.row-move:hover {
+.row-move:hover,
+.row-index:hover {
   background: var(--hover-bg);
 }
 .fs-item.is-drop-target {
@@ -421,6 +468,8 @@ function selectRow(index: number, event?: MouseEvent) {
 }
 .fs-item:hover .row-move,
 .fs-item.is-focused .row-move,
+.fs-item:hover .row-index,
+.fs-item.is-focused .row-index,
 .fs-item:hover .row-remove,
 .fs-item.is-focused .row-remove {
   opacity: 1;

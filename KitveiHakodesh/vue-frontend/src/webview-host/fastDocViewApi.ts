@@ -4,6 +4,7 @@
  * side (Core FastDocView + one Dispatcher case per op) must match it exactly.
  */
 import { serviceCall, serviceGetUrl } from './serviceClient'
+import { clickedWindow } from './serviceReplyBuffer'
 import { logged } from '@/utils/errorLog'
 
 /** What `fastDocViewOpen` returns: the document's identity for every later call, and its shape. */
@@ -31,6 +32,8 @@ export interface FastDocViewSummary {
   sectionsVersion?: number
   /** The copy's version (FastDocViewBlocks) now: 0 at an open; a save's copy goes on with the count (the same blocks). */
   version: number
+  /** The file a .docx copy reads: the same in another opening, the same file. None: another format, or its index is not made yet. */
+  fileStamp?: string | null
   /** The page cancelled the open before it finished: nothing opened (the service's quiet answer to a cancel). */
   cancelled?: boolean
 }
@@ -81,6 +84,8 @@ export interface FastDocViewNote {
   /** Drawn before the index was final with something only the final index knows (a field, a numbering
    * format): fetched again (and searched again by the notes search) once the index is complete. */
   provisional?: boolean
+  /** A field in its text read the body (REF ...). Told with the text (`notes`), never with a block's note keys. */
+  readsOtherBlocks?: boolean
 }
 
 export interface FastDocViewBlock {
@@ -93,6 +98,15 @@ export interface FastDocViewBlock {
   /** Drawn before the index was final with something only the final index knows (an .odt connector
    * glued to shapes in other blocks): fetched again once the index is complete. */
   provisional?: boolean
+  /** The list its label is counted in (null: no number), and the levels, a bit each, whose numbers the label shows. */
+  list?: number | null
+  levels?: number
+  /** A field in it read other blocks. With the list: what an edit elsewhere is checked against (isReached). */
+  readsOtherBlocks?: boolean
+  /** `html` is the page's own drawing of a format (useFastDocViewDocument.ts drawFormatLocally); never the service's word. */
+  isDrawnHere?: boolean
+  /** A counted field (SEQ, AUTONUM, LISTNUM) in it. */
+  showsCounter?: boolean
 }
 
 /** What `fastDocViewScan` returns: the index state after one more building step. */
@@ -217,10 +231,10 @@ export interface FastDocViewApi {
    */
   pictureSource(documentId: string, pictureId: string): Promise<string | null>
   close(documentId: string): Promise<void>
+  /** Waits for another program to change the file: true once it did (and nothing here is unsaved), false after a while without. `seen`: the stamp of a change told already, not told again. Optional: a host without it is not told. */
+  watchFile?(documentId: string, seen: string, signal: AbortSignal): Promise<{ changed: boolean; stamp: string }>
   /** The paged view (optional: a host without it shows no pages): every section's page setup, in block order. */
   pageSections?(documentId: string): Promise<FastDocViewPageSection[]>
-  /** The paged view: page breaks the producer saved (.docx / .odt), far-jump hints. */
-  pageAnchors?(documentId: string): Promise<FastDocViewPageAnchor[]>
   /** The paged view: one header / footer story's HTML ('' when unknown). */
   headerFooter?(documentId: string, story: number): Promise<string>
   /** The paged view: the saved page index of this file as it is now (empty when none; saved beside the lines index). */
@@ -269,13 +283,6 @@ export interface FastDocViewPageSection {
   } | null
   /** Footnotes numbered again on every page (w:numRestart="eachPage"); null = the numbers the library drew. */
   pageFootnotes?: { format: string; start: number } | null
-}
-
-/** A page break the producer saved in the file. */
-export interface FastDocViewPageAnchor {
-  blockIndex: number
-  isAtBlockStart: boolean
-  pageIndex: number
 }
 
 /** What `fastDocViewPicture` returns: one picture's bytes. */
@@ -355,7 +362,7 @@ const serviceFastDocViewApi: FastDocViewApi = {
     await serviceCall('fastDocViewCancelOpen', { openId })
   },
   blocks: async (documentId, first, count) =>
-    await serviceCall<FastDocViewBlocks>('fastDocViewBlocks', { documentId, first, count }),
+    await serviceCall<FastDocViewBlocks>('fastDocViewBlocks', { documentId, first, count }, undefined, { frameOf: clickedWindow() }),
   notes: async (documentId, first, count) =>
     (await serviceCall<FastDocViewNote[]>('fastDocViewNotes', { documentId, first, count })) ?? [],
   noteBlocks: async (documentId, first = 0) =>
@@ -398,12 +405,12 @@ const serviceFastDocViewApi: FastDocViewApi = {
       .catch(logged('fastDocViewApi: close'))
     return Promise.resolve()
   },
+  watchFile: (documentId, seen, signal) =>
+    serviceCall<{ changed: boolean; stamp: string }>('fastDocViewWatch', { documentId, seen }, signal, { background: true }),
   properties: async (documentId) =>
     (await serviceCall<FastDocViewProperties>('fastDocViewProperties', { documentId })) ?? null,
   pageSections: async (documentId) =>
     (await serviceCall<FastDocViewPageSection[]>('fastDocViewPageSections', { documentId })) ?? [],
-  pageAnchors: async (documentId) =>
-    (await serviceCall<FastDocViewPageAnchor[]>('fastDocViewPageAnchors', { documentId })) ?? [],
   headerFooter: async (documentId, story) =>
     (await serviceCall<{ html?: string }>('fastDocViewHeaderFooter', { documentId, story }))?.html ?? '',
   pagedLayout: async (documentId, key) =>
@@ -416,8 +423,8 @@ const serviceFastDocViewApi: FastDocViewApi = {
 }
 
 /** The calls that take no open copy's id (or end it): not tracked. Every other method's FIRST argument must be a
- * document id - a new method that takes something else first belongs here. */
-const UNTRACKED = new Set<keyof FastDocViewApi>(['open', 'cancelOpen', 'toratEmetLinkTarget', 'close'])
+ * document id - a new method that takes something else first belongs here. `watchFile` waits long: a close does not wait for it. */
+const UNTRACKED = new Set<keyof FastDocViewApi>(['open', 'cancelOpen', 'toratEmetLinkTarget', 'close', 'watchFile'])
 
 export const fastDocViewApi: FastDocViewApi = Object.fromEntries(
   Object.entries(serviceFastDocViewApi).map(([name, call]) => [

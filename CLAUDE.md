@@ -21,6 +21,11 @@ The ONE working copy of each is committed here (edit in place). Built by their o
 cloned as gitignored siblings when needed: KleiKodesh/KitveiHakodeshDictionary (public),
 KleiKodesh/SearchExpansion (private); their builds write over the copies here.
 
+# Permissions we hold - never ask again (user, 2026-12-26)
+
+Recorded in `docs/permissions/`: Otzaria's semantic library (SeforimSemanticSearch) and the Pardes semantic model may ship
+in public releases. Look there before raising a license question; a new permission is recorded there the day it is given.
+
 # Files live beside the app - never anywhere else (VITAL)
 
 The app is portable: every index, cache, download, snapshot, log and temp file goes in a
@@ -77,8 +82,27 @@ portable, dev). Registry settings and file associations are outside this rule; a
   Others' uncommitted edits in the main tree are NEVER a reason to leave it (agents included): work
   beside them. If they touch a file you must edit, first ask the session that owns them (ListAgents /
   SendMessage; none found: ask the user); then commit only your hunks (patch + `git apply --cached`).
+- Cloud sessions run tests with `Build/cloud/test.py` (user, 2026-12-28): `changed`, or the one part being worked on (`ui tabStore`,
+  `service fts-scope`, `docs table-edit`, `live notebook-text`); it builds only what that part needs. GitHub Actions for what only Windows
+  can show and before a landing. Table: `Build/cloud/README.md`.
 - Tests proportional: one targeted check; full suites / sweeps / speed numbers only for core
   changes or when asked (long runs in GitHub Actions). QA review of the staged diff: as in the orchestrator skill.
+
+# GitHub Actions: shared by all sessions (user, 2026-12-26)
+
+All sessions use the same account, about 20 jobs at once. For every session, in every repo:
+- While working on one thing run only its own test (a workflow's inputs choose it); the full set once, before landing.
+- First look at what runs (`gh api ".../actions/runs?status=in_progress"`, `queued`). Never start a second run of the same
+  commit and inputs. Cancel your own run when a newer commit replaces it; never another session's: write to that session.
+- Group changes so that one run covers them. Read a red log before running again; re-run only failed jobs.
+- A workflow you write or change: build once and share the result with jobs side by side; keep what a build or a download
+  needs in a cache whose key follows its content; long installs beside the build, not before it; a time limit on every
+  job; `concurrency` that cancels what a newer push replaces; push triggers with `branches`, not only `paths` (the first
+  push of a new branch starts every job). Splitting stops paying where the setup (1-2 min) is as long as the test.
+- A speed comparison keeps both sides in one job on one runner. Every check still runs: faster never means fewer.
+- Questions to real Word: the one open run (`scripts/ask-word.sh`, below), never an installation of your own.
+- In Claude cloud the session "notebook editor" coordinates the runs: tell it (`send_message`) before a run of over
+  30 minutes or more than 5 jobs, and ask it for help with a slow workflow. If it is archived, these rules are enough.
 
 # Lazy loading / windowed = all the way down (VITAL, user 2026-12-11)
 
@@ -93,6 +117,15 @@ data set. If a full read is truly unavoidable for one feature (e.g. a search), s
 - The goal: the user edits a document in MS Word and in our app, back and forth, and feels no real difference.
 - That is a rule about DATA: what Word wrote in the .docx is kept, and what we write is what Word writes and
   expects, saved in the .docx itself (track changes included). Checked in real Word in CI, both ways.
+- How to ask real Word (user, 2026-12-26): through its API (COM, the object model VSTO uses). A question about what Word
+  does is answered by a script that drives Word, never from memory. Word needs Windows, so in the cloud it runs in GitHub
+  Actions, and ONE run with Word stays open for all sessions (FastDocView `word-open.yml`): do not install Word per question.
+  Ask from a FastDocView checkout: `scripts/ask-word.sh scripts/<probe>.ps1 [-Name value] [--file doc] [--harness '<mode>']`
+  (exit 69 = none is open: it prints the command that opens one; it closes itself after 40 idle minutes). About the
+  script's own time plus seconds. Asks and answers are PUBLIC: only test texts. The check of our saved files before a
+  landing stays `docx-package-save.yml`. The API types (`Selection.TypeText`), switches the keyboard (`KeyboardBidi`, `KeyboardLatin`),
+  edits, formats, reads and saves. `TypeText` is not a real key press; say so when it matters. Keep Word's answers as test
+  cases, so that they are checked again on Linux without Word.
 - Everything else (what a formatting or document command does, layout, lists, tables, views) goes by
   LibreOffice's actual code, read, never remembered (below).
 - VS Code / Monaco stays the model for instant windowed rendering, editing and speed (below).
@@ -127,6 +160,12 @@ data set. If a full read is truly unavoidable for one feature (e.g. a search), s
   is read as well, and a difference is named.
   Not covered: a crash, text lost through our own error, slowness, or a breach of our own written rules. Those are bugs as
   they stand.
+- What the user sees is never invented (user, 2026-12-27: a coordinator accepted a reviewer's idea that closing a tab stops a
+  running Replace All, without a word to the user; VS Code and LibreOffice both let it finish). Closing, stopping, waiting, asking,
+  messages, defaults, what a key or click does: BEFORE it is built or accepted, open the source of the known app and do as it
+  does (VS Code for tabs, windows, find, editing; LibreOffice for document commands; Word asked through its API). A reviewer's
+  or agent's idea is not a source. No app has the case: take the nearest thing one does, name it, and tell the user it is our choice.
+- What the user started is never dropped silently: it finishes, or the user is asked or told.
 - Every session follows this unreminded: each subagent brief states it, and each QA review treats a
   citation not actually read in this session as a finding.
 - Speed and efficiency in all code: the editor as fast as VS Code / Monaco, measured side by side
@@ -156,6 +195,11 @@ data set. If a full read is truly unavoidable for one feature (e.g. a search), s
 
 # Do what was asked; claim only what was checked (VITAL, user 2026-12-11)
 
+- What the user says is CANON (user, 2026-12-27). Carry it out as said: no exceptions, conditions or "only where needed"
+  of your own, not even to save results or speed. Write it into the notes, in English, the same day, and pass it to
+  agents as said. A consequence the user may not have seen is told in one line, while the work goes on as ordered. A way
+  to do more than was ordered is at most an option, off by default. (Cause: the user ordered a cap on the word walk; the
+  coordinator told the agent to skip the cap in some cases.)
 - Do what the user asked. Never swap in another design on your own (e.g. a port instead of the
   index the user named); if the asked way seems wrong, say why and ASK before doing anything else.
 - Never state a fact about the code, data or tools ("X can't do Y", "it's lazy", "it's instant")
@@ -171,6 +215,16 @@ data set. If a full read is truly unavoidable for one feature (e.g. a search), s
   "probably" works is a guess: read first, then plan. If it was not read, say "not checked" and read it
   before saying more. (Cause: a coordinator told the user the line regex should "look up long words in
   the word list" without reading the code, which already does exactly that.)
+- Before saying the engine lacks something or why it is slow, search the code for an existing mechanism and cite file:line.
+  Not found or not checked: say so, and propose nothing on it. Simplifying for the user must not change the facts. (User, 2026-12-27.)
+
+# Keyboard shortcuts: the browsers' keys first (user, 2026-12-28)
+
+- Match the known browser shortcuts as closely as possible, now and in every future change: a new or changed shortcut takes the
+  key browsers use for that action, and a browser key gets no other meaning. Read Chromium's list
+  (`chrome/browser/ui/accelerator_table.cc`), never from memory. In an edited document's text Word's keys win.
+- Ctrl+Shift+W closes all tabs, never the window. The kept differences are listed at the top of `shortcutRegistry.ts`.
+- What WebView2 does with a key is tested (`browser-keys-check.yml`), never assumed.
 
 # Shabbat (VITAL)
 
@@ -189,6 +243,10 @@ Kitvei HaKodesh - never just "the update" or "the code" (user, 2026-12-24).
 "Take care of issue #N" means the whole loop, no further asking: fix, test (targeted check that
 reproduces the issue, then passes), commit + push, then close the issue with a Hebrew comment that
 says what was fixed, links the fix commit, and asks the user to tell us if it is fixed in the next version.
+Every comment Claude posts on GitHub (issue or PR) says that Claude wrote it, since it goes up under the user's account
+(user, 2026-12-27). Last lines of the body, before posting:
+`---`
+`<sub>תגובה זו נכתבה על ידי Claude (בינה מלאכותית), ולא על ידי המפתח עצמו.</sub>`
 Session title: the issue's own title (in its language), never "issue #N" or "Fix #N".
 
 # Notebook editor (FastDocView editing)
@@ -209,6 +267,6 @@ and do the whole handoff it describes in one pass. Not auto-loaded, to save toke
 
 @docs/SEMANTIC-CLOUD-HANDOFF.md
 
-# Search engine / Otzaria issues: paused handoff (2026-12-24)
+# Search engine / Otzaria issues: handoff (2026-12-27)
 
-@docs/handoff/2026-12-24/HANDOFF.md
+@docs/handoff/2026-12-27/search-engine.md

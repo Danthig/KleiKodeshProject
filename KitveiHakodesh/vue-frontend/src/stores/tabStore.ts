@@ -1,10 +1,14 @@
+import type { LinkPassage } from '@/utils/appDeepLink'
 import { defineStore } from 'pinia'
 import { ref, computed, watch, nextTick, toRaw } from 'vue'
 import { lsGet, lsSet } from '@/utils/persistence'
 import { announceSharedChange, onSharedChange, withSharedLock } from '@/webview-host/sharedData'
 import { useCoalescedWrite } from '@/composables/useCoalescedWrite'
 import { capturePositionsForTab } from '@/webview-host/persistenceFlush'
+import { isSavedForFile } from '@/features/fast-doc-view/fastDocViewFileKey'
 import { tabsListKey } from './workspaceStore'
+import { mergeTabLists, showsSame, type SavedTab } from './mergeTabLists'
+import { hasTabStrip, opensPagesInPlace, showsTabStrip } from '@/webview-host/tabMode'
 import { useWorkspaceStore } from './workspaceStore'
 import {
   getTabViewState,
@@ -53,15 +57,13 @@ import {
   canGoBack as historyCanGoBack,
   canGoForward as historyCanGoForward,
 } from './navHistory'
-import { useBookViewStore, type DocumentGuard } from './bookViewStore'
+import { useBookViewStore, type UnsavedFile } from './bookViewStore'
 import {
-  navigatesDestinationsInPlace,
   hasNativeChromeTabs,
   isVstoEnvironment,
 } from '@/webview-host/bridge'
 import { useFrequentFoldersStore } from '@/stores/frequentFoldersStore'
 import { parentFolder } from '@/utils/filePath'
-import { isWindowFullscreen } from '@/utils/isWindowFullscreen'
 import {
   dropUncheckedCommentaryForTab,
   pruneUncheckedCommentary,
@@ -86,6 +88,7 @@ export type TabRoute =
   | '/file-search'
   | '/widget'
   | '/user-space'
+  | '/file-explorer'
   | '/user-space-search'
   | '/notebooks'
   | '/hebrewbooks-search'
@@ -116,8 +119,11 @@ export interface Tab {
   pdfInitialPage?: number
   // A folder search's query, put in the PDF's search bar once when its hit opens (marked through the bar, dismissed by
   // closing it), with that search's word distance and order. One-shot like pdfInitialPage. Not persisted.
-  // keepFocus: opened from the side panel, which keeps the focus.
+  // keepFocus: opened beside the results (side panel, split view), which keep the focus.
   pdfInitialSearch?: { query: string; maxWordDistance: number; requireOrdered: boolean; keepFocus?: boolean }
+  // A folder search's hit in a /fast-doc-view document: the block it opens at and the query for its search bar. One-shot
+  // like pdfInitialPage: the page takes it when it mounts, into its own saved view state. Not persisted.
+  fastDocViewInitialHit?: { blockIndex: number; search?: { query: string; maxWordDistance: number; requireOrdered: boolean; inNotes?: boolean; keepFocus?: boolean } }
   // Persisted - a /pdf-view tab opened as a scanned edition of a text book: that book, so the PDF's toolbar offers
   // its related books; and its top line when the PDF opened (where a related book opens when the book is not beside it).
   // Dropped when the tab leaves the PDF view.
@@ -130,6 +136,8 @@ export interface Tab {
   openTocLineIndex?: number
   /** Pixels into `openTocLineIndex`: set when returning to an exact place (Back, recents). */
   openTocLineOffsetPx?: number
+  /** A file (/fast-doc-view, /html-view) opens at this place: a return to it (Back, a recents row). Its page takes it once and clears it. */
+  openFilePlace?: LocationPosition
   // Bumped to force a book-view remount when navigating within the SAME book.
   // BookView reads openTocEntryId/openTocLineIndex once at setup, and AppPageView's
   // pageKey is tabId:bookId — unchanged for the same book — so a same-book jump
@@ -140,13 +148,15 @@ export interface Tab {
   // Triggers a momentary background flash on the target line, then fades. Consumed
   // and cleared on open like the openToc* fields.
   flashOpenLine?: boolean
+  // The exact text a link opened: landed on and lit briefly. Consumed on open.
+  openPassage?: LinkPassage
   searchHighlightLineIndex?: number
   // A library search's query, opened in the book view's search bar (marked through the bar,
   // dismissed by closing it), with that search's word distance and order. Consumed on open.
   searchHighlightQuery?: string
   searchHighlightMaxWordDistance?: number
   searchHighlightRequireOrdered?: boolean
-  /** Opened from the side panel: the focus stays there, not in the search bar. */
+  /** Opened beside the results (side panel, split view): the focus stays there, not in the search bar. */
   searchHighlightKeepFocus?: boolean
   // Where in the line's raw text the clicked result's snippet sits (its first marked
   // word): the view lands there, not at the line's first mark - in a long line the
@@ -201,6 +211,8 @@ export interface Tab {
   // The same for the UserSpace page (route '/user-space'): one step key per folder on the path
   // (useUserSpace.pathKeys).
   userSpaceBrowsePath?: string[]
+  // The folder the file explorer page (route '/file-explorer') stands in; '' = This PC.
+  explorerPath?: string
   // And the root pills its search was narrowed to (userSpaceRootKey).
   userSpaceRootKeys?: string[]
   // The User Space search page (or the HebrewBooks search page, the same model) was opened fresh and has not searched since: a reload shows it blank, not with the tab's stored search. Persisted; cleared by a search, Back/Forward and a recent entry.
@@ -307,7 +319,9 @@ const POSITION_FIELDS = [
   'openTocEntryId',
   'openTocLineIndex',
   'openTocLineOffsetPx',
+  'openFilePlace',
   'flashOpenLine',
+  'openPassage',
   'searchHighlightLineIndex',
   'searchHighlightQuery',
   'searchHighlightMaxWordDistance',
@@ -340,6 +354,7 @@ const TRANSIENT_FIELDS = [
   'pdfInitialOutlineTarget',
   'pdfInitialPage',
   'pdfInitialSearch',
+  'fastDocViewInitialHit',
 ] as const satisfies readonly (keyof Tab)[]
 
 /**
@@ -381,6 +396,7 @@ const WATCHED_FIELDS = [
   'notebooksSearchQuery',
   'documentCommentaryPanels',
   'userSpaceBrowsePath',
+  'explorerPath',
   'userSpaceRootKeys',
   'userSpaceSearchBlank',
   'tocPath',
@@ -404,6 +420,8 @@ interface PersistedTabList {
   /** Each extra window's active tab, by window key (the main window's is activeTabId). */
   activeByWindow?: Record<string, string>
   nextId: number
+  /** The Word panes' shared list: the tabs closed lately in any of them, newest last (mergeTabLists.ts). */
+  closed?: string[]
   /**
    * Tab-id → access stamp, most-recently-active = highest. Optional: a list saved
    * by an older build restores with no recency and falls back to strip order.
@@ -436,6 +454,13 @@ export const useTabStore = defineStore('tabs', () => {
   // Each tab's host registration is given back exactly once, when the tab really drops its file (tabFileRegistrations.ts).
   trackTabFileRegistrations(tabs)
   let nextId = 1
+  // Word's panes (and the dev browser's pages) show one tab list, kept in sync; the desktop app is one page with a list of its own.
+  const sharesTabList = !hasNativeChromeTabs
+  /** Never used before, in any pane that shares the list: there the clock is in it. */
+  function newTabId(): string {
+    nextId = sharesTabList ? Math.max(nextId + 1, Date.now() * 1000 + Math.floor(Math.random() * 1000)) : nextId + 1
+    return String(nextId)
+  }
 
   // ── Windows ───────────────────────────────────────────────────────────────
   // The page can draw more than one app window (AppWindowLayer.vue): '' is the main
@@ -468,23 +493,47 @@ export const useTabStore = defineStore('tabs', () => {
     return tabs.value.find((t) => t.id === tabId)?.windowKey ?? ''
   }
 
-  /** The window's tabs in strip order. A split tab's second pane is not one of them (it belongs to its host). */
-  function tabsIn(windowKey: string): Tab[] {
+  /** Every tab kept for the window, the ones single tab mode hides too. */
+  function allTabsIn(windowKey: string): Tab[] {
     return tabs.value.filter((t) => (t.windowKey ?? '') === windowKey && !t.splitOf)
+  }
+
+  /**
+   * The window's tabs in strip order. A split tab's second pane is not one of them (it belongs to its host).
+   * In single tab mode only the tab on screen: the others wait in `tabs` until tabs are turned on again.
+   */
+  function tabsIn(windowKey: string): Tab[] {
+    const all = allTabsIn(windowKey)
+    if (hasTabStrip()) return all
+    const shown = activeIdIn(windowKey)
+    return all.filter((t) => t.id === shown)
+  }
+
+  /** The tabs, second panes included, the reader can get to now (see tabsIn). Look here for an open tab to go back to. */
+  function reachableTabs(): Tab[] {
+    if (hasTabStrip()) return tabs.value
+    const shown = activeIdIn('')
+    return tabs.value.filter((t) => t.id === shown || t.splitOf === shown)
   }
 
   function activeIdIn(windowKey: string): string {
     const id = activeByWindow.value[windowKey]
     if (id && tabs.value.some((t) => t.id === id && (t.windowKey ?? '') === windowKey && !t.splitOf)) return id
-    return tabsIn(windowKey)[0]?.id ?? ''
+    return allTabsIn(windowKey)[0]?.id ?? ''
   }
 
   const activeTabId = computed<string>({
     get: () => activeIdIn(focusedWindow.value) || activeIdIn(''),
+    /**
+     * The one way another tab takes a window's place (a click, a tab just opened, moved in or come from another program). The tab shown there unmounts:
+     * its unsaved PDF edits ask first. After Cancel it stays shown, and a tab just opened waits in the strip.
+     */
     set: (target) => {
       // A split tab's second pane is shown by activating its host.
       const id = tabs.value.find((t) => t.id === target)?.splitOf ?? target
       const windowKey = windowOf(id)
+      const leaving = activeIdIn(windowKey)
+      if (leaving && leaving !== id && guardPageGone(leaving, () => switchTab(id))) return
       activeByWindow.value = { ...activeByWindow.value, [windowKey]: id }
       focusedWindow.value = windowKey
     },
@@ -502,14 +551,16 @@ export const useTabStore = defineStore('tabs', () => {
   /**
    * Moves a tab into another window of this page - live, nothing reloads. `toWindow`
    * null opens a new window for it. Returns the window's key. The window the tab left
-   * closes when it was its last tab (the main window gets a home tab instead).
+   * closes when it was its last tab (the main window gets a home tab instead). '' while
+   * unsaved PDF edits in it are asked about: its page starts anew in the other window.
    */
   function moveTabToWindow(tabId: string, toWindow: string | null, position = -1): string {
     const tab = tabs.value.find((t) => t.id === tabId)
     if (!tab) return ''
     const from = tab.windowKey ?? ''
+    if (from === toWindow) return from
+    if (guardPageGone(tabId, () => moveTabToWindow(tabId, toWindow, position))) return ''
     const to = toWindow ?? freeWindowKey()
-    if (from === to) return to
     // One change of the list, never "removed, then added": the tab's file registration (tabFileRegistrations, which
     // sees every change on its own) would take a removal as the tab going away and release its file - a moved PDF
     // tab then got 404 for its own file in the new window.
@@ -525,9 +576,9 @@ export const useTabStore = defineStore('tabs', () => {
     const before = position >= 0 && position < inTarget.length ? inTarget[position] : undefined
     rest.splice(before ? rest.indexOf(before) : rest.length, 0, moved)
     tabs.value = rest
-    activeByWindow.value = { ...activeByWindow.value, [to]: tabId }
-    focusedWindow.value = to
+    if (!(to in activeByWindow.value)) activeByWindow.value = { ...activeByWindow.value, [to]: tabId }      // (a new window)
     leaveWindowIfEmpty(from, tabId)
+    activeTabId.value = tabId
     return to
   }
 
@@ -571,7 +622,7 @@ export const useTabStore = defineStore('tabs', () => {
    * fullscreen) openTab would replace the tab being read.
    */
   function openTabAt(entry: Tab, position: LocationPosition | undefined, windowKey: string, index: number, keepPin = false, split?: SplitPaneSnapshot) {
-    if (!hasNativeChromeTabs || isWindowFullscreen(windowKey)) return
+    if (!showsTabStrip(windowKey)) return
     const { id: _id, pinned, windowKey: _window, ...fields } = entry
     const patch: Omit<Tab, 'id'> = { ...fields, windowKey }
     if (keepPin && pinned) patch.pinned = true
@@ -620,7 +671,7 @@ export const useTabStore = defineStore('tabs', () => {
       applyTabPatch(existing, { ...fields, navNonce: nextNavNonce() })
       return existing.id
     }
-    const pane: Tab = { ...fields, id: String(++nextId), splitOf: hostId }
+    const pane: Tab = { ...fields, id: newTabId(), splitOf: hostId }
     if (host.windowKey) pane.windowKey = host.windowKey
     tabs.value.push(pane)
     recordNavigation(pane)
@@ -653,17 +704,24 @@ export const useTabStore = defineStore('tabs', () => {
     return id
   }
 
-  /** Closes `hostId`'s second pane (its unsaved PDF edits ask first). */
-  function closeSplitPane(hostId: string) {
+  /** Closes `hostId`'s second pane (its unsaved edits ask first; `hasWaited`: after its running save). */
+  function closeSplitPane(hostId: string, hasWaited = false) {
     const pane = splitPaneOf(hostId)
     if (!pane) return
-    if (guardPdfClose([pane], () => closeSplitPane(hostId))) return
+    if (useBookViewStore().afterReplaces([pane.id], () => closeSplitPane(hostId, hasWaited))) return
+    if (!hasWaited && waitsForSave([pane], () => closeSplitPane(hostId, true))) return
+    if (guardPdfClose([pane], () => closeSplitPane(hostId, true))) return
     // The host remembers what the pane showed; the pane itself is disposed.
     const snapshot = splitSnapshotOf(hostId)
     if (snapshot) updateTabWithoutHistory(hostId, { lastSplit: snapshot })
     releasePdfCloseState(pane.id)
     disposeClosedTab(pane.id)
     tabs.value = tabs.value.filter((t) => t !== pane)
+  }
+
+  /** The tab in the OTHER pane of `tabId`'s split tab (where showBeside lands); undefined when it is not split. */
+  function otherPaneOf(tabId: string): string | undefined {
+    return tabs.value.find((t) => t.id === tabId)?.splitOf ?? splitPaneOf(tabId)?.id
   }
 
   /**
@@ -754,7 +812,7 @@ export const useTabStore = defineStore('tabs', () => {
   interface ClosedTab { entry: Tab; position?: LocationPosition; windowKey: string; index: number; split?: SplitPaneSnapshot }
   const closedTabs = ref<ClosedTab[][]>([])
   const MAX_CLOSED_STEPS = 25
-  /** Set while closeTabs runs: its tabs go into this one step. */
+  /** Set while several tabs close together (asOneClosedStep): they go into this one step. */
   let closingGroup: ClosedTab[] | null = null
 
   function rememberClosedTab(tab: Tab) {
@@ -766,16 +824,64 @@ export const useTabStore = defineStore('tabs', () => {
     else closedTabs.value = [...closedTabs.value.slice(-(MAX_CLOSED_STEPS - 1)), [closed]]
   }
 
-  /** The reader closes several tabs at once: one step for "Reopen closed tab". */
-  function closeTabs(ids: string[]) {
+  /** The tabs remembered while `remember` runs are one step for "Reopen closed tab". */
+  function asOneClosedStep(remember: () => void) {
     const group: ClosedTab[] = []
     closingGroup = group
     try {
-      for (const id of ids) closeTab(id, false, true)
+      remember()
     } finally {
       closingGroup = null
     }
     if (group.length > 0) closedTabs.value = [...closedTabs.value.slice(-(MAX_CLOSED_STEPS - 1)), group]
+  }
+
+  /** The reader closes several tabs at once: one step for "Reopen closed tab". */
+  function closeTabs(ids: string[]) {
+    const closing = withPanes(ids)
+    if (ids.length > 1 && (useBookViewStore().runningReplacesOf(closing).length > 0 || ids.some((id) => tabs.value.some((t) => t.id === id && isUnsaved(t, closing))))) {
+      void allAnswered(ids).then((givenUp) => {
+        if (!givenUp) return
+        for (const id of givenUp) approvedPdfClose.add(id)
+        try { closeTogether(ids) } finally { for (const id of givenUp) approvedPdfClose.delete(id) }
+      }).catch((error) => console.error('[tabs] the tabs stay open', error))
+    } else closeTogether(ids)
+  }
+  /** The tabs, and their second panes, which close with them. */
+  const withPanes = (ids: string[]) => ids.flatMap((id) => [id, splitPaneOf(id)?.id ?? []].flat())
+  /** Something in the tab, or in its second pane, is in no file yet. `closing`: a file that only these have is one. */
+  const isUnsaved = (tab: Tab, closing: string[]) => unsavedIn(tab.id, closing).length > 0
+  function unsavedIn(id: string, closing: string[]): UnsavedFile[] {
+    const { unsavedPdf, unsavedDocuments } = useBookViewStore()
+    return withPanes([id]).flatMap((one) => [...unsavedPdf(one), ...unsavedDocuments(one, closing)])
+  }
+  /**
+   * Asks about each of several tabs closed together, one after the other, before any closes, about a replace that runs in it too. Null at the first Cancel, or
+   * "Save" that left something unsaved: none closes, and what was answered before stays done, saved or taken back to the file (VS Code: editorGroupView.ts
+   * closeEditors, handleCloseConfirmation, doHandleCloseConfirmation, a custom `closeHandler.confirm` among them). Else the tabs whose edits could not be
+   * taken back: they close all the same (there: a soft revert, "a user can always close a dirty editor even when reverting fails").
+   */
+  async function allAnswered(ids: string[]): Promise<Set<string> | null> {
+    const closing = withPanes(ids), bookViewStore = useBookViewStore()
+    // (one file in two of the tabs is one)
+    const nameOf = (file: UnsavedFile) => 'key' in file ? `document ${file.key}` : `pdf ${file.tabId}`
+    const givenUp = new Set<string>(), isGivenUp = (file: UnsavedFile) => givenUp.has(nameOf(file))
+    for (const id of ids) {
+      let goOn = () => {}, stays = () => {}
+      const replaceOver = new Promise<boolean>((answer) => { goOn = () => answer(true); stays = () => answer(false) })
+      if (bookViewStore.afterReplaces(withPanes([id]), goOn, stays) && !(await replaceOver)) return null
+      const tab = tabs.value.find((t) => t.id === id)
+      if (!tab || unsavedIn(id, closing).every(isGivenUp)) continue
+      const pane = splitPaneOf(id)
+      const isAnswered = await new Promise<boolean>((answer) => {
+        if (!guardPdfClose(pane ? [tab, pane] : [tab], () => answer(true), { staysTill: { closing, stays: () => answer(false), gaveUp: (files) => { for (const file of files) givenUp.add(nameOf(file)) } } })) answer(true)
+      })
+      if (!isAnswered) return null
+    }
+    return new Set(closing.filter((id) => [...bookViewStore.unsavedPdf(id), ...bookViewStore.unsavedDocuments(id, closing)].some(isGivenUp)))
+  }
+  function closeTogether(ids: string[]) {
+    asOneClosedStep(() => { for (const id of ids) closeTab(id, false, true, ids.length > 1) })
   }
 
   /** Brings back the last closed step, each tab into its own window when that is still open, else the one in use. */
@@ -793,7 +899,8 @@ export const useTabStore = defineStore('tabs', () => {
   // After `goneTabId` left `windowKey`: an emptied extra window closes; an emptied main
   // window gets a home tab; otherwise a window whose active tab left picks its neighbour.
   function leaveWindowIfEmpty(windowKey: string, goneTabId: string, neighbourIndex = -1) {
-    const left = tabsIn(windowKey)
+    // Single tab mode: the shown tab closed, so a home tab takes its place, never one of the hidden tabs.
+    const left = !hasTabStrip() && activeByWindow.value[windowKey] === goneTabId ? [] : tabsIn(windowKey)
     const next = { ...activeByWindow.value }
     if (left.length === 0) {
       if (windowKey !== '' || mainWindowClosed) {
@@ -808,7 +915,7 @@ export const useTabStore = defineStore('tabs', () => {
           focusedWindow.value = mainWindowClosed ? (Object.keys(next).find((k) => k !== '') ?? '') : ''
         return
       }
-      const home: Tab = { id: String(++nextId), title: t('stores.tabTitle.home'), route: '/' }
+      const home: Tab = { id: newTabId(), title: t('stores.tabTitle.home'), route: '/' }
       tabs.value.push(home)
       next[''] = home.id
     } else if (next[windowKey] === goneTabId || !next[windowKey]) {
@@ -901,19 +1008,10 @@ export const useTabStore = defineStore('tabs', () => {
     // the same localFilePath itself.
     if (saved) saved.tabs = saved.tabs.map((t) => ((t.route as string) === '/txt-view' ? { ...t, route: '/fast-doc-view' as const } : t))
     if (saved && saved.tabs.length > 0) {
-      // Single-tab hosts (VSTO task pane, dev browser) paint no tab list, so restoring
-      // a multi-tab session there would bring back tabs the reader cannot see or reach.
-      // Keep the one they left off in. A session saved on the desktop app and later
-      // opened in the task pane hits exactly this.
-      // The tab keeps its second pane (split view) there too.
-      const restored =
-        hasNativeChromeTabs
-          ? saved.tabs
-          : saved.tabs.filter((t) => t.id === saved.activeTabId || t.splitOf === saved.activeTabId)
-
+      // Single tab mode shows the tab left off in; the others come back too, hidden (tabsIn), for when tabs are turned on.
       // `pane` was the in-app split view's field. Split view is gone (windows side by side
       // replaced it), so those tabs simply come back as ordinary tabs.
-      tabs.value = (restored.length > 0 ? restored : saved.tabs.filter((t) => !t.splitOf).slice(0, 1)).map((t) => {
+      tabs.value = saved.tabs.map((t) => {
         const { pane: _oldPane, ...tab } = t as Tab & { pane?: unknown }
         return tab
       })
@@ -961,7 +1059,13 @@ export const useTabStore = defineStore('tabs', () => {
         accessOrder.value = live
         accessTick = live.size > 0 ? Math.max(...live.values()) : 0
       }
+    } else if (sharesTabList) {
+      // Nothing saved: a home tab with an id of its own, so that two panes' first tabs are not taken for one.
+      const home: Tab = { ...DEFAULT_TAB, id: newTabId() }
+      tabs.value = [home]
+      activeByWindow.value = { '': home.id }
     }
+    if (sharesTabList) startTabSync(saved)
 
     // The page host's tabs come back in windows it opens; the first takes the main window's
     // tabs (an older session's too). A launch that opens no window leaves them waiting.
@@ -971,7 +1075,7 @@ export const useTabStore = defineStore('tabs', () => {
     // are locations, not tabs, so there is nothing to reconcile against the live
     // list — only the stamp counter has to resume above the highest one loaded.
     // Keyed by the workspace, not the window: the Word pane and the desktop app share one list.
-    void loadRecentLocations(wsStore.activeId).then((saved) => {
+    void loadRecentLocations(wsStore.loadedId).then((saved) => {
       recentLocations.value = saved
       recentSyncBaseMap = recentSyncBase(saved)
       recentStampTick = saved.reduce((max, l) => Math.max(max, l.recentStamp ?? 0), 0)
@@ -1004,6 +1108,7 @@ export const useTabStore = defineStore('tabs', () => {
     '/websites',
     '/file-search',
     '/user-space',
+    '/file-explorer',
     '/user-space-search',
     '/notebooks',
     '/hebrewbooks-search',
@@ -1019,6 +1124,7 @@ export const useTabStore = defineStore('tabs', () => {
     '/websites': t('stores.tabTitle.websites'),
     '/file-search': t('stores.tabTitle.fileSearch'),
     '/user-space': t('stores.tabTitle.userSpace'),
+    '/file-explorer': t('stores.tabTitle.fileExplorer'),
     '/user-space-search': t('stores.tabTitle.userSpaceSearch'),
     '/notebooks': t('stores.tabTitle.notebooks'),
     '/hebrewbooks-search': t('stores.tabTitle.hebrewBooksSearch'),
@@ -1026,10 +1132,10 @@ export const useTabStore = defineStore('tabs', () => {
 
   // ── Tab list persistence ──────────────────────────────────────────────────
 
-  // The workspace id is bound when the write is SCHEDULED, not when it runs: a
-  // workspace switch reassigns activeId and reloads, and a write landing in between
-  // must still go to the workspace these tabs belong to.
-  function persistTabs(wsId: string) {
+  // `storageId` is the workspace the page loaded with, so a write between a workspace
+  // switch and the reload still goes to the workspace these tabs belong to.
+  function persistTabs() {
+    const wsId = useWorkspaceStore().storageId
     // A workspace deleted while its write was pending must not come back as an orphan key.
     // Checked against the shared list, so a workspace another window deleted stays deleted.
     // Workspace ids never contain '@' (windowScope.ts), so the part before it is the workspace.
@@ -1037,14 +1143,16 @@ export const useTabStore = defineStore('tabs', () => {
     // Settings is the one destination that survives a restart: reopening on the
     // settings page (and its scroll, see settingsViewMemory) is where the user left off.
     // A split tab's second pane is saved whatever it shows: it is part of its host tab.
-    const persistable = tabs.value.filter(
-      isPersistedTab,
-    )
+    if (sharesTabList) return syncTabs(wsId, true)
+    const persistable = tabs.value.filter(isPersistedTab)
+    // A window with only unsaved pages (the catalog, a search) comes back too, with a home tab.
+    for (const key of extraWindowKeys.value) {
+      if (persistable.some((t) => t.windowKey === key && !t.splitOf)) continue
+      const id = activeIdIn(key)
+      if (id) persistable.push({ id, title: t('stores.tabTitle.home'), route: '/', windowKey: key })
+    }
     lsSet<PersistedTabList>(tabsListKey(wsId), {
-      tabs: persistable.map(withoutTransientFields).map((t) => {
-        if (import.meta.env.DEV) assertWatched(t)
-        return t
-      }),
+      tabs: persistable.map(savedFormOf),
       activeTabId: persistable.some((t) => t.id === activeIdIn(''))
         ? activeIdIn('')
         : (persistable.find((t) => !t.windowKey && !t.splitOf)?.id ?? activeIdIn('')),
@@ -1058,6 +1166,207 @@ export const useTabStore = defineStore('tabs', () => {
           .filter((e): e is readonly [string, number] => e[1] !== undefined),
       ),
     })
+  }
+
+  /** The tab as it is saved. */
+  function savedFormOf(tab: Tab): Tab {
+    const saved = withoutTransientFields(tab)
+    if (import.meta.env.DEV) assertWatched(saved)
+    return saved
+  }
+
+  // ── One tab list in all Word panes ────────────────────────────────────────
+  // In tabs mode every pane has the same tabs, whatever they show, and each pane chooses which one is on its screen. In
+  // single tab mode a pane is on its own: it saves its tab into the list and takes nothing from the others.
+
+  /** The tabs as this pane last saved them: what differs now was changed here. Null until init. */
+  let syncBase: Map<string, SavedTab> | null = null
+  /** Every tab this pane had then, the unsaved ones too: one missing now was closed here. */
+  let syncedIds = new Set<string>()
+  /** Told with every save until it is read back from the list: another pane's save in the same moment may have missed it. */
+  const closedHere = new Set<string>()
+  const MAX_CLOSED_IDS = 1000
+  let savedOwnView = ''
+  /** Local files of tabs taken from another pane: served to this page once the tab is shown here. */
+  const filesToRestore = new Set<string>()
+
+  /** The workspace these tabs belong to: a switch names the next one before the page reloads into it. */
+  let syncedWorkspaceId = ''
+
+  function startTabSync(saved: PersistedTabList | null) {
+    syncedWorkspaceId = useWorkspaceStore().storageId
+    syncBase = new Map((saved?.tabs ?? []).map((tab) => [tab.id, toPlainTab(tab as Tab)]))
+    syncedIds = new Set(tabs.value.map((tab) => tab.id))
+  }
+  const toPlainTab = (tab: Tab) => JSON.parse(JSON.stringify(savedFormOf(tab))) as SavedTab
+
+  /** What this pane saves. A single tab on a page that is not kept (the catalog, a search) starts again on a home tab. */
+  function tabsToSync(): SavedTab[] {
+    const shownId = activeIdIn('')
+    return tabs.value.map((tab) => toPlainTab(
+      hasTabStrip() || tab.id !== shownId || isPersistedTab(tab) ? tab : { id: tab.id, title: t('stores.tabTitle.home'), route: '/' },
+    ))
+  }
+
+  /**
+   * Brings this pane's changes into the stored list and, in tabs mode, takes the others'. `ownChange` false: another pane
+   * saved. Then only a difference in the tabs themselves is written: which tab is on screen differs from pane to pane, and
+   * they would answer each other for ever.
+   */
+  function syncTabs(wsId: string, ownChange: boolean) {
+    if (!syncBase || wsId !== syncedWorkspaceId) return
+    // Another page deleted the workspace: its list must not come back.
+    if (!useWorkspaceStore().existsInSharedList(wsId.split('@')[0]!)) return
+    const stored = lsGet<PersistedTabList>(tabsListKey(wsId))
+    const mine = tabsToSync()
+    const present = new Set(tabs.value.map((tab) => tab.id))
+    for (const id of syncedIds) if (!present.has(id)) closedHere.add(id)
+    for (const id of stored?.closed ?? []) closedHere.delete(id)
+    // In single tab mode the tab on screen is this pane's own, also when another pane closed the one it began as.
+    const isOwnTab = (id: string) => !hasTabStrip() && id === activeIdIn('')
+    const closed = [...new Set([...(stored?.closed ?? []), ...closedHere])].filter((id) => !isOwnTab(id))
+    const merged = mergeTabLists(syncBase, mine, stored?.tabs as SavedTab[] | undefined ?? [], new Set(closed), IDENTITY_FIELDS)
+
+    const closedToKeep = closed.slice(-MAX_CLOSED_IDS)
+    const isChanged = JSON.stringify([merged, closedToKeep]) !== JSON.stringify([stored?.tabs ?? [], stored?.closed ?? []])
+    // Which tab is on screen and the order of use: saved when they changed here, never because another pane's list was taken.
+    const ownView = JSON.stringify([activeIdIn(''), [...accessOrder.value]])
+    if (isChanged || (ownChange && ownView !== savedOwnView)) {
+      const order = { ...stored?.accessOrder, ...Object.fromEntries(accessOrder.value) }
+      const shownId = activeIdIn('')
+      const isSaved = lsSet<PersistedTabList>(tabsListKey(wsId), {
+        tabs: merged as unknown as Tab[],
+        activeTabId: merged.some((tab) => tab.id === shownId) ? shownId : (merged.find((tab) => !tab.splitOf)?.id ?? shownId),
+        nextId,
+        closed: closedToKeep,
+        accessOrder: Object.fromEntries(merged.filter((tab) => order[tab.id] !== undefined).map((tab) => [tab.id, order[tab.id]!])),
+      })
+      // Storage full: this pane's changes stay its own, for the next save.
+      if (isSaved === false) return
+      savedOwnView = ownView
+      if (isChanged) announceSharedChange('tabs')
+    }
+    if (hasTabStrip()) adoptSharedTabs(merged)
+    syncBase = new Map(tabsToSync().map((tab) => [tab.id, tab]))
+    syncedIds = new Set(tabs.value.map((tab) => tab.id))
+  }
+
+  /** Edits or a save under way in the tab or its second pane: another pane neither closes it here nor moves it to another page. */
+  function isHeldHere(tab: Tab): boolean {
+    const hostId = tab.splitOf ?? tab.id
+    const pane = splitPaneOf(hostId)
+    return hasUnsavedEdits(hostId) || useBookViewStore().pendingSaves(pane ? [hostId, pane.id] : [hostId]).length > 0
+  }
+
+  /** Makes this pane's tabs the shared list. Which tab is on screen here stays, unless another pane closed it. */
+  function adoptSharedTabs(shared: readonly SavedTab[]) {
+    const shownId = activeIdIn('')
+    const isOnScreen = (tab: Tab) => (tab.splitOf ?? tab.id) === shownId
+    const own = new Map(tabs.value.map((tab) => [tab.id, tab]))
+    const next = shared.map((saved) => {
+      const tab = own.get(saved.id)
+      if (tab) {
+        if (!isHeldHere(tab)) takeSharedFields(tab, saved, isOnScreen(tab))
+        return tab
+      }
+      filesToRestore.add(saved.id)
+      const added = { ...saved } as unknown as Tab
+      // Its first history entry, as for a tab restored at start: something to go back to.
+      if (isHistoryWorthy(added)) pushLocation(added.id, locationFromTab(added, nextRecentStamp(), undefined))
+      return added
+    })
+    const sharedIds = new Set(shared.map((saved) => saved.id))
+    tabs.value.forEach((tab, at) => {
+      if (sharedIds.has(tab.id)) return
+      if (isHeldHere(tab)) next.splice(Math.min(at, next.length), 0, tab)
+      else forgetTabClosedElsewhere(tab.id)
+    })
+    if (!next.some((tab) => !tab.splitOf)) next.push({ ...DEFAULT_TAB, id: newTabId() })
+    if (next.length === tabs.value.length && next.every((tab, at) => tab.id === tabs.value[at]!.id)) return
+    const wasAt = tabsIn('').findIndex((tab) => tab.id === shownId)
+    tabs.value = next
+    const left = tabsIn('')
+    // Closed in another pane while it was on screen here: its neighbour, as when it is closed here.
+    if (!left.some((tab) => tab.id === shownId))
+      activeByWindow.value = { ...activeByWindow.value, '': left[Math.min(Math.max(wasAt, 0), left.length - 1)]!.id }
+  }
+
+  /** The pane that closed the tab deleted what is stored for it; here only this page's memory of it goes. */
+  function forgetTabClosedElsewhere(id: string) {
+    releasePdfCloseState(id)
+    dropHistory(id)
+    filesToRestore.delete(id)
+    nextTick(() => dropUncheckedCommentaryForTab(id))
+  }
+
+  /**
+   * Another pane's changes to a tab. On screen here with the same page, only its name and pin are taken: the place in the
+   * text, the open folder and the like are this pane's own.
+   */
+  function takeSharedFields(tab: Tab, saved: SavedTab, onScreen: boolean) {
+    const now = toPlainTab(tab)
+    const isMoved = !showsSame(now, saved, IDENTITY_FIELDS)
+    const fields: readonly (keyof Tab)[] = isMoved || !onScreen ? WATCHED_FIELDS : ['title', 'pinned']
+    const changed = fields.filter((field) => JSON.stringify(now[field]) !== JSON.stringify(saved[field]))
+    if (changed.length === 0) return
+    if (isMoved) {
+      leaveLocation(tab.id)
+      useLocalFileStore().releaseTabFile(tab.id)
+      for (const field of TRANSIENT_FIELDS) delete tab[field]
+      tab.navNonce = nextNavNonce()
+      filesToRestore.add(tab.id)
+    }
+    for (const field of changed) {
+      if (saved[field] === undefined) delete tab[field]
+      else Object.assign(tab, { [field]: saved[field] })
+    }
+    if (!isMoved) return
+    if (isHistoryWorthy(tab)) pushLocation(tab.id, locationFromTab(tab, nextRecentStamp(), undefined))
+    if (onScreen) restoreSharedFile(tab)
+  }
+
+  function restoreSharedFile(tab: Tab) {
+    if (!filesToRestore.delete(tab.id) || tab.localFileVirtualUrl || tab.localFileConverting) return
+    if ((tab.route === '/pdf-view' || tab.route === '/html-view') && (tab.localFilePath || tab.localFileHbBookId))
+      void useLocalFileStore().restoreTab(tab.id, true)
+  }
+
+  /**
+   * A file that could not be loaded in this pane: true when its tab is every pane's, so it stays as it is and the file is
+   * asked for again the next time the tab is shown here.
+   */
+  function keepsTabForLater(tabId: string): boolean {
+    if (!sharesTabList || !hasTabStrip()) return false
+    filesToRestore.add(tabId)
+    return true
+  }
+
+  if (sharesTabList) {
+    watch(() => [activeIdIn(''), splitPaneOf(activeIdIn(''))?.id], (shown) => {
+      for (const id of shown) {
+        const tab = tabs.value.find((one) => one.id === id)
+        if (tab) restoreSharedFile(tab)
+      }
+    })
+    // Tabs turned on: panes that each went their own way in one tab come together. The page on screen here stays, in a tab of its own.
+    watch(hasTabStrip, (on) => {
+      if (!on || !syncBase || useWorkspaceStore().storageId !== syncedWorkspaceId) return
+      const shown = tabs.value.find((tab) => tab.id === activeIdIn(''))
+      const base = shown && syncBase.get(shown.id)
+      const stored = shown && lsGet<PersistedTabList>(tabsListKey(useWorkspaceStore().storageId))?.tabs.find((tab) => tab.id === shown.id)
+      const isTheirs = !!shown && !!base && (!stored
+        || (!showsSame(stored as unknown as SavedTab, base, IDENTITY_FIELDS) && !showsSame(stored as unknown as SavedTab, toPlainTab(shown), IDENTITY_FIELDS)))
+      if (isTheirs) {
+        if (canDuplicateTab(shown.id)) duplicateTab(shown.id)
+        else openTab({ title: shown.title, route: shown.route })
+      }
+      syncTabs(useWorkspaceStore().storageId, true)
+    })
+    onSharedChange('tabs', () => {
+      if (!hasTabStrip()) return
+      // A save still waiting here goes along (its own timer finds nothing left to change).
+      syncTabs(useWorkspaceStore().storageId, false)
+    }, (key) => key === tabsListKey(useWorkspaceStore().storageId))
   }
 
   // ── Recording where the reader has been ───────────────────────────────────
@@ -1077,9 +1386,21 @@ export const useTabStore = defineStore('tabs', () => {
     }
     const tabState = peekTabViewState(tab.id)
     if (!tabState) return undefined
+    // One saved place per tab, of the file it names: it may still be (or a late save makes it again) the file just left.
+    const isOfThisFile = (savedFile: string | undefined) =>
+      savedFile != null && isSavedForFile(savedFile, tab.localFilePath ?? null)
     if (tab.route === '/html-view') {
-      return tabState.htmlViewScrollTop != null
+      return tabState.htmlViewScrollTop != null && isOfThisFile(tabState.htmlViewFile)
         ? { htmlViewScrollTop: tabState.htmlViewScrollTop }
+        : undefined
+    }
+    if (tab.route === '/fast-doc-view') {
+      return tabState.fastDocViewBlockIndex != null && isOfThisFile(tabState.fastDocViewFile)
+        ? {
+            documentBlock: tabState.fastDocViewBlockIndex,
+            documentBlockOffset: tabState.fastDocViewBlockOffset,
+            documentPagedAnchor: tabState.fastDocViewPagedAnchor,
+          }
         : undefined
     }
     if (tab.route === '/search') {
@@ -1183,6 +1504,7 @@ export const useTabStore = defineStore('tabs', () => {
   function showLocationWithoutRecording(tab: Tab, location: NavLocation) {
     const patch = tabPatchForLocation(location)
     applyLocationPosition(patch, location)
+    dropPlaceOfShownFile(tab, patch)
     rememberLeftPage(tab)
     dropDraftOfOtherSearch(tab, patch)
     // Same rule as applyTabPatch: the outgoing document's pending jump must not
@@ -1340,7 +1662,7 @@ export const useTabStore = defineStore('tabs', () => {
   }
 
   /**
-   * "Close all pages" (Ctrl+X) for environments without a native tab strip.
+   * "Close all pages" (Alt+X; without a native tab strip Ctrl+Shift+X too).
    *
    * Clears the entire per-tab history stack and all unpinned recentLocations, then
    * navigates home.
@@ -1355,6 +1677,8 @@ export const useTabStore = defineStore('tabs', () => {
 
     forgetClosedPageState(tab)
     showHomeWithoutRecording(tab)
+    // A tab that showed home already keeps its page: this tells it to focus its search field (HomePage).
+    tab.navNonce = nextNavNonce()
   }
 
 
@@ -1400,7 +1724,7 @@ export const useTabStore = defineStore('tabs', () => {
   // be added here too - the dev assertion in persistTabs shouts if one is forgotten.
   const _persistedSnapshot = computed(() =>
     tabs.value
-      .filter(isPersistedTab)
+      .filter((t) => sharesTabList || isPersistedTab(t))
       .map((t) => WATCHED_FIELDS.map((f) => t[f])),
   )
   // accessOrder is included so a recency change (which changes neither the snapshot
@@ -1408,27 +1732,23 @@ export const useTabStore = defineStore('tabs', () => {
   // Both writes are coalesced (trailing ~300ms, flushed on hide/unload): a scroll moves
   // the breadcrumb on every tick, and each move used to rewrite the whole tab list and
   // the whole recents list.
-  let pendingTabsWorkspaceId = ''
-  const tabsWrite = useCoalescedWrite(() => persistTabs(pendingTabsWorkspaceId))
-  watch([_persistedSnapshot, activeByWindow, accessOrder], () => {
-    const wsId = useWorkspaceStore().storageId
-    // A write still pending for the previous workspace goes out as-is first.
-    if (pendingTabsWorkspaceId !== wsId) tabsWrite.flush()
-    pendingTabsWorkspaceId = wsId
-    tabsWrite.schedule()
-  })
+  const tabsWrite = useCoalescedWrite(persistTabs)
+  // The tab mode too: what is saved for the shown tab depends on it (persistTabs).
+  watch([_persistedSnapshot, activeByWindow, accessOrder, hasTabStrip], () => tabsWrite.schedule())
 
   // Locations are plain data, so the list persists whole. Deep watch: positions are
   // folded into existing entries in place by captureCurrentPosition.
   // The list is shared with the Word pane (another page on the same profile), which writes it
   // too: every save merges into what is stored (mergeRecentLocations) instead of replacing it,
   // and takes the merged list back, so a visit in either place lands on top in both.
-  let pendingRecentsWorkspaceId = ''
   const recentsSignature = (list: RecentLocation[]) =>
     list.map((l) => `${locationKey(l)}|${l.lastVisitedAt}|${l.pinned ? 1 : 0}`).join('\n')
   // One page at a time: the list is read, merged and saved in steps.
-  const syncRecents = (wsId: string, write: boolean) => withSharedLock('recents', () => syncRecentsLocked(wsId, write))
-  async function syncRecentsLocked(wsId: string, write: boolean): Promise<void> {
+  const syncRecents = (write: boolean) => withSharedLock('recents', () => syncRecentsLocked(write))
+  async function syncRecentsLocked(write: boolean): Promise<void> {
+    // The workspace's id, not this window's: every window and the Word pane share one list.
+    const wsId = useWorkspaceStore().loadedId
+    if (useWorkspaceStore().isLoadedDeleted()) return
     const before = recentLocations.value
     const stored = await loadRecentLocations(wsId)
     const merged = mergeRecentLocations(before, stored, recentSyncBaseMap)
@@ -1440,7 +1760,7 @@ export const useTabStore = defineStore('tabs', () => {
     // The base is what this page holds from now on: the merged list when it takes it, else
     // its own (then the stored list already has this page's changes, and the next merge adds
     // only what this page does after this point).
-    const take = wsId === useWorkspaceStore().activeId && recentLocations.value === before
+    const take = recentLocations.value === before
       && recentsSignature(merged) !== recentsSignature(before)
     recentSyncBaseMap = recentSyncBase(take ? merged : before)
     // A change made meanwhile is left alone: its own save merges again.
@@ -1449,16 +1769,10 @@ export const useTabStore = defineStore('tabs', () => {
     recentStampTick = Math.max(recentStampTick, merged.reduce((max, l) => Math.max(max, l.recentStamp ?? 0), 0))
   }
   // The put's promise is handed back so a host flush can wait for it to land.
-  const recentsWrite = useCoalescedWrite(() => syncRecents(pendingRecentsWorkspaceId, true))
+  const recentsWrite = useCoalescedWrite(() => syncRecents(true))
   watch(
     recentLocations,
-    () => {
-      // The workspace's id, not this window's: every window and the Word pane share one list.
-      const wsId = useWorkspaceStore().activeId
-      if (pendingRecentsWorkspaceId !== wsId) recentsWrite.flush()
-      pendingRecentsWorkspaceId = wsId
-      recentsWrite.schedule()
-    },
+    () => recentsWrite.schedule(),
     { deep: true },
   )
 
@@ -1466,7 +1780,7 @@ export const useTabStore = defineStore('tabs', () => {
   async function reloadSharedRecents(): Promise<void> {
     const flushed = recentsWrite.flush()
     if (flushed) await flushed
-    else await syncRecents(useWorkspaceStore().activeId, false)
+    else await syncRecents(false)
   }
   onSharedChange('recents', reloadSharedRecents)
 
@@ -1495,7 +1809,7 @@ export const useTabStore = defineStore('tabs', () => {
   /** The tabs ordered most-recently-active first. Unvisited tabs keep their strip order behind the visited ones. */
   function mruTabs(): Tab[] {
     const order = accessOrder.value
-    return tabs.value
+    return reachableTabs()
       .filter((t) => !t.splitOf)
       .map((t, i) => ({ t, i }))
       .sort((a, b) => {
@@ -1543,9 +1857,9 @@ export const useTabStore = defineStore('tabs', () => {
   /**
    * Opens a tab and focuses it.
    *
-   * Hosts without a native tab strip (VSTO task pane, dev browser) are single-tab by
-   * construction: they paint no tab list, so a second tab would be a document with no
-   * way back to it. Full screen hides the native strip too, so it behaves the same.
+   * Single tab mode (Word's pane, dev browser) paints no tab list, so a second tab
+   * would be a document with no way back to it. The desktop app's full screen hides
+   * the strip too, so it behaves the same.
    * There, this navigates the current tab instead of adding one. The
    * nonce mirrors openBookTarget's in-place path — AppPageView keys on tabId:bookId,
    * so re-opening the same book would otherwise not remount.
@@ -1555,14 +1869,14 @@ export const useTabStore = defineStore('tabs', () => {
    * restore both land in one tab as a result.
    */
   function openTab(partial: Omit<Tab, 'id'>) {
-    if (!hasNativeChromeTabs || isWindowFullscreen(partial.windowKey ?? focusedWindow.value)) {
+    if (!showsTabStrip(partial.windowKey ?? focusedWindow.value)) {
       // In a split tab: the pane the reader is in, not always the first one.
       const target = tabs.value.find((t) => t.id === keyTabOf(activeTabId.value)) ?? activeTab.value
       applyTabPatch(target, { ...partial, navNonce: nextNavNonce() })
       return target
     }
 
-    const tab: Tab = { id: String(++nextId), ...partial }
+    const tab: Tab = { id: newTabId(), ...partial }
     // A new tab opens in the window the reader is working in, unless the caller named one.
     if (!('windowKey' in partial) && focusedWindow.value !== '') tab.windowKey = focusedWindow.value
     if (tab.windowKey === '') delete tab.windowKey
@@ -1584,6 +1898,9 @@ export const useTabStore = defineStore('tabs', () => {
    *    tabId alone and so does NOT remount for /search → /search; it watches
    *    `searchRestore` instead. The nonce here is what makes returning to the SAME
    *    row twice register as two navigations rather than an unchanged object.
+   *  - a file (document, HTML / TXT): the place itself, taken by its page as it opens. No
+   *    nonce: a row of the file already shown leaves the reader where they are
+   *    (dropPlaceOfShownFile).
    */
   function applyLocationPosition(patch: Partial<Omit<Tab, 'id'>>, location: NavLocation) {
     const index = location.position?.scrollIndex
@@ -1601,6 +1918,16 @@ export const useTabStore = defineStore('tabs', () => {
         nonce: nextNavNonce(),
       }
     }
+    const position = location.position
+    if (position && ((location.route === '/fast-doc-view' && position.documentBlock != null) ||
+        (location.route === '/html-view' && position.htmlViewScrollTop != null))) {
+      patch.openFilePlace = position
+    }
+  }
+
+  /** The tab shows this very file already: its page does not open again, so nothing would take the place. */
+  function dropPlaceOfShownFile(tab: Tab, patch: Partial<Omit<Tab, 'id'>>) {
+    if (patch.openFilePlace && !changesIdentity(tab, patch)) delete patch.openFilePlace
   }
 
   /**
@@ -1626,12 +1953,7 @@ export const useTabStore = defineStore('tabs', () => {
     // Sequential navigation (Ctrl+Tab, swipe) cycles by index, which only works
     // if a tab keeps its position; MRU reordering made "next" oscillate between
     // the two most-recent tabs instead of advancing through the list.
-    const tab = tabs.value.find((t) => t.id === id)
-    if (!tab) return
-    // The tab shown now in that window unmounts: its unsaved PDF edits ask first.
-    const leaving = activeIdIn(windowOf(id))
-    if (leaving && leaving !== id && guardPdfLeave(leaving, () => switchTab(id))) return
-    activeTabId.value = id
+    if (tabs.value.some((t) => t.id === id)) activeTabId.value = id
   }
 
   function closeAllTabs(windowKey = focusedWindow.value) {
@@ -1639,13 +1961,15 @@ export const useTabStore = defineStore('tabs', () => {
     const closing = tabsIn(windowKey)
     // Their second panes go too (reconcileSplitPanes): their unsaved PDF edits ask with them.
     const panes = closing.map((t) => splitPaneOf(t.id)).filter((p): p is Tab => !!p)
-    if (guardPdfClose([...closing, ...panes], () => closeAllTabs(windowKey))) return
+    if (guardPdfClose([...closing, ...panes], () => closeAllTabs(windowKey), { asksAgain: true })) return
+    // One step for "Reopen closed tab", as in a browser. Read before any tab's state is dropped.
+    asOneClosedStep(() => { for (const tab of closing) rememberClosedTab(tab) })
     for (const pane of panes) releasePdfCloseState(pane.id)
     for (const tab of closing) {
       releasePdfCloseState(tab.id)
       disposeClosedTab(tab.id)
     }
-    const home: Tab = { id: String(++nextId), title: t('stores.tabTitle.home'), route: '/' }
+    const home: Tab = { id: newTabId(), title: t('stores.tabTitle.home'), route: '/' }
     if (windowKey !== '') home.windowKey = windowKey
     tabs.value = [...tabs.value.filter((t) => !closing.includes(t)), home]
     activeTabId.value = home.id
@@ -1671,47 +1995,109 @@ export const useTabStore = defineStore('tabs', () => {
    *
    * The dirty check asks the tab's live PDF viewer (its registered bridge); a tab
    * whose page is not mounted has nothing unsaved.
+   *
+   * After "Save", what is unsaved still (a letter typed meanwhile, a save that failed) keeps the tabs open, with no second question (editorGroupView.ts
+   * doHandleCloseConfirmation: `return editor.isDirty()`). `asksAgain`: Close All alone asks about those (editorActions.ts AbstractCloseAllAction, "Finally close all editors").
+   * `staysTill`: one of several closed together (`closing`), asked before any closes: "Don't save" takes it back to the file, it stays till all are answered; `stays`: it is not closed; `gaveUp`: the files whose edits could not be taken back.
    */
-  function guardPdfClose(candidates: Tab[], retry: () => void, leavingOnly = false): boolean {
+  function guardPdfClose(candidates: Tab[], retry: () => void, { leavingOnly = false, asksAgain = false, staysTill }: { leavingOnly?: boolean; asksAgain?: boolean; staysTill?: { closing: string[]; stays: () => void; gaveUp: (files: UnsavedFile[]) => void } } = {}): boolean {
     const bookViewStore = useBookViewStore()
-    const closing = candidates.map((t) => t.id)
+    const closing = staysTill?.closing ?? candidates.map((t) => t.id)
+    // a replace runs in one of the pages, also when the tab is only left: its page unmounts
+    if (bookViewStore.afterReplaces(candidates.map((t) => t.id), retry, staysTill?.stays)) return true
     // A .docx's edits stay held while the tab shows something else: only closing the tab asks about them.
-    const documentsOf = (t: Tab): DocumentGuard[] => leavingOnly ? [] : bookViewStore.unsavedDocuments(t.id, closing)
-    const dirty = candidates.filter(
-      (t) => !approvedPdfClose.has(t.id) && (bookViewStore.hasUnsavedPdfChanges(t.id) || documentsOf(t).length > 0),
-    )
+    const documentsOf = (t: Tab) => leavingOnly ? [] : bookViewStore.unsavedDocuments(t.id, closing)
+    const isDirty = (t: Tab) => bookViewStore.hasUnsavedPdfChanges(t.id) || documentsOf(t).length > 0
+    const dirty = candidates.filter((t) => !approvedPdfClose.has(t.id) && isDirty(t))
     if (dirty.length === 0) return false
+    // the question about them is up already: its answer is this close's too, which then goes on (editorGroupView.ts mapEditorToPendingConfirmation).
+    // Not when that one asks only about leaving a PDF and this one closes a .docx held behind it as well.
+    const rounds = dirty.map((t) => askedAbout.get(t.id))
+    if (rounds.every((round, i) => round && !(round.leavingOnly && documentsOf(dirty[i]!).length > 0))) {
+      rounds.at(-1)!.joined.push({ goOn: retry, stays: staysTill?.stays })
+      return true
+    }
     // One file in several of the tabs is named (and saved) once; the answer still holds for each of them.
     const named = new Set<string>()
-    const toSave = dirty.map((t) => {
-      const titles = bookViewStore.hasUnsavedPdfChanges(t.id) ? [t.title || t.localFileName || ''] : []
-      for (const document of documentsOf(t)) if (!named.has(document.key)) { named.add(document.key); titles.push(document.title) }
-      return { id: t.id, titles }
-    }).filter(({ titles }) => titles.length > 0)
+    const files = dirty.flatMap((t) => [...bookViewStore.unsavedPdf(t.id), ...documentsOf(t).filter(({ key }) => !named.has(key) && named.add(key))])
+    const round = { leavingOnly, joined: [] as Joined[] }
+    for (const t of dirty) askedAbout.set(t.id, round)
+    const answered = () => { for (const t of dirty) if (askedAbout.get(t.id) === round) askedAbout.delete(t.id) }
+    const goOn = () => { for (const one of [retry, ...round.joined.map((joined) => joined.goOn)]) one() }
+    const stay = () => { answered(); for (const one of [staysTill, ...round.joined]) one?.stays?.() }
+    const closeIfSaved = () => { if (asksAgain || !dirty.some(isDirty)) { answered(); goOn() } else stay() }
     bookViewStore.requestPdfCloseConfirm(
-      toSave.flatMap(({ titles }) => titles),
-      () => {
-        for (const t of dirty) approvedPdfClose.add(t.id)
-        try {
-          retry()
-        } finally {
-          // The re-run is synchronous; anything still approved afterwards was
-          // NOT closed by it (e.g. the tab moved panes while the dialog was
-          // up and the recomputed close set no longer includes it). A stale
-          // approval would let a later dirty close of that tab skip the
-          // prompt entirely — release the whole round.
-          for (const t of dirty) approvedPdfClose.delete(t.id)
-        }
+      files,
+      {
+        proceed: () => {
+          if (staysTill) {
+            void bookViewStore.noteAnswered((async () => {
+              const failed: UnsavedFile[] = []
+              for (const file of files) await file.revert().catch((error) => { failed.push(file); console.error('[tabs] taking the unsaved edits back failed', file.title, error) })
+              if (failed.length === 0) return closeIfSaved()
+              staysTill.gaveUp(failed)
+              answered()
+              goOn()
+            })())
+            return
+          }
+          answered()
+          for (const t of dirty) approvedPdfClose.add(t.id)
+          try {
+            goOn()
+          } finally {
+            // The re-run is synchronous; anything still approved afterwards was
+            // NOT closed by it (e.g. the tab moved panes while the dialog was
+            // up and the recomputed close set no longer includes it). A stale
+            // approval would let a later dirty close of that tab skip the
+            // prompt entirely — release the whole round.
+            for (const t of dirty) approvedPdfClose.delete(t.id)
+          }
+        },
+        saved: closeIfSaved,
+        cancelled: stay,
       },
-      toSave.length === 1 ? toSave[0]!.id : null,
     )
     return true
   }
+  /** The tabs a question about their unsaved edits is up for, and the closes that wait for its answer besides the one that asked. */
+  interface Joined { goOn: () => void; stays?: () => void }
+  const askedAbout = new Map<string, { leavingOnly: boolean; joined: Joined[] }>()
 
-  /** The same guard for a tab that stays open but leaves its PDF (switch tab, navigate, Back). */
+  /** The tabs whose close waits for a running save. */
+  const waitingToClose = new Set<string>()
+  /**
+   * True when the close of one tab (with its second pane) waits for its files' running saves: `retry` closes it once they are over, and asks only
+   * if something is unsaved still (a failed save, a letter typed meanwhile). VS Code's editorGroupView.ts handleCloseConfirmation: a single
+   * editor's joinPendingSave is awaited, with no limit of time, before the question, and nothing more is done when the editor left the group meanwhile
+   * (here: the tab closed, moved to another window, or shows something else).
+   * Closing several at once asks without waiting, as there (closeEditors). Nothing shows the wait; a second close meanwhile joins this one.
+   */
+  function waitsForSave(closing: Tab[], retry: () => void): boolean {
+    const ids = closing.map((t) => t.id), id = ids[0]!
+    if (waitingToClose.has(id)) return true
+    if (ids.some((id) => approvedPdfClose.has(id))) return false      // answered already
+    const saves = useBookViewStore().pendingSaves(ids)
+    if (saves.length === 0) return false
+    const shown = (tab: Tab | undefined) => tab && JSON.stringify([tab.windowKey, tab.route, tab.localFilePath, tab.bookId])
+    const wasShown = shown(closing[0])
+    waitingToClose.add(id)
+    void Promise.all(saves)
+      .finally(() => waitingToClose.delete(id))
+      .then(() => { if (shown(tabs.value.find((t) => t.id === id)) === wasShown) retry() })
+      .catch((error) => console.error('[tabs] the tab stays open', error))
+    return true
+  }
+
+  /** The same guard for a tab that stays open but leaves its PDF (navigate, Back). */
   function guardPdfLeave(tabId: string, retry: () => void): boolean {
     const tab = tabs.value.find((t) => t.id === tabId)
-    return !!tab && guardPdfClose([tab], retry, true)
+    return !!tab && guardPdfClose([tab], retry, { leavingOnly: true })
+  }
+
+  /** The same for a tab whose whole page goes, its second pane's with it (another tab shown, the tab moved to another window). */
+  function guardPageGone(tabId: string, retry: () => void): boolean {
+    return guardPdfClose(tabs.value.filter((t) => t.id === tabId || t.splitOf === tabId), retry, { leavingOnly: true })
   }
 
   /** Post-close cleanup shared by every close path. */
@@ -1723,14 +2109,19 @@ export const useTabStore = defineStore('tabs', () => {
   /**
    * `withWindow`: the tab closes because its window was closed (closeWindow), not on its own.
    * `byReader`: the reader closed it (strip, menu, Ctrl+W): "Reopen closed tab" can bring it back.
+   * `hasWaited`: not to wait for a running save (waited already, or one of several closed together).
    */
-  function closeTab(id: string, withWindow = false, byReader = false) {
+  function closeTab(id: string, withWindow = false, byReader = false, hasWaited = withWindow) {
     const idx = tabs.value.findIndex((t) => t.id === id)
     if (idx === -1) return
     const tab = tabs.value[idx]!
     // Its second pane closes with it (reconcileSplitPanes), so its unsaved PDF edits ask too.
     const pane = splitPaneOf(id)
-    if (guardPdfClose(pane ? [tab, pane] : [tab], () => closeTab(id, withWindow, byReader))) return
+    const closing = pane ? [tab, pane] : [tab]
+    // (before the save, which waits behind it)
+    if (useBookViewStore().afterReplaces(closing.map((t) => t.id), () => closeTab(id, withWindow, byReader, hasWaited))) return
+    if (!hasWaited && waitsForSave(closing, () => closeTab(id, withWindow, byReader, true))) return
+    if (guardPdfClose(closing, () => closeTab(id, withWindow, byReader, true))) return
     if (pane) releasePdfCloseState(pane.id)
     releasePdfCloseState(id)
     // Read the tab's place before its per-tab state is dropped.
@@ -1741,7 +2132,7 @@ export const useTabStore = defineStore('tabs', () => {
     // The app's last tab, closed on its own: its window stays and shows a home tab (closing
     // the window is what quits the app). One change of the list, so the window never empties.
     if (!withWindow && windowKey !== '' && tabs.value.filter((t) => !t.splitOf).length === 1) {
-      const home: Tab = { id: String(++nextId), title: t('stores.tabTitle.home'), route: '/', windowKey }
+      const home: Tab = { id: newTabId(), title: t('stores.tabTitle.home'), route: '/', windowKey }
       if (pane) disposeClosedTab(pane.id)
       tabs.value = [home]
       activeByWindow.value = { ...activeByWindow.value, [windowKey]: home.id }
@@ -1851,19 +2242,26 @@ export const useTabStore = defineStore('tabs', () => {
   }
 
   function applyTabPatch(tab: Tab, patch: Partial<Omit<Tab, 'id'>>) {
-    // A PDF tab moving to another document or page type: its unsaved edits ask first.
-    const leavingPdf =
-      tab.route === '/pdf-view' && ((patch.route !== undefined && patch.route !== tab.route) || changesIdentity(tab, patch))
-    if (leavingPdf && guardPdfLeave(tab.id, () => applyTabPatch(tab, patch))) return
+    const remounts = (patch.route !== undefined && patch.route !== tab.route) || patch.navNonce !== undefined || changesIdentity(tab, patch)
+    const isRestoring = restoringLocation
+    if (remounts && useBookViewStore().afterReplaces([tab.id], () => {
+      const now = tabs.value.find((t) => t.id === tab.id)      // (closed meanwhile, or moved to another window: another object)
+      if (!now) return
+      restoringLocation = isRestoring
+      try { applyTabPatch(now, patch) } finally { restoringLocation = false }
+    })) return
+    // A PDF tab moving to another document or page type, or showing its file anew (AppPageView.vue pageKey): its unsaved edits ask first.
+    if (remounts && tab.route === '/pdf-view' && guardPdfLeave(tab.id, () => applyTabPatch(tab, patch))) return
     const navigating = isNavigationPatch(patch)
     if (navigating) leaveLocation(tab.id)
     const changesPage = patch.route !== undefined && patch.route !== tab.route
     if (changesPage) {
       rememberLeftPage(tab)
-      if (navigatesDestinationsInPlace && !restoringLocation) patch = returnToLeftPage(tab, patch)
+      if (opensPagesInPlace() && !restoringLocation) patch = returnToLeftPage(tab, patch)
       dropDraftOfOtherSearch(tab, patch)
     }
 
+    dropPlaceOfShownFile(tab, patch)
     // Identity changed, so the outgoing document's position state is stale by
     // definition (see IDENTITY_FIELDS / POSITION_FIELDS). Clear it before the merge
     // rather than asking every caller to — a merge preserves what a patch omits, and
@@ -1877,7 +2275,7 @@ export const useTabStore = defineStore('tabs', () => {
     // Entering a search page by a fresh navigation (nav menu, home tile, address bar) shows it
     // blank; Back/Forward and tab switches never come through here, so they restore the last search.
     // Not where pages open in place (returnToLeftPage).
-    if (!navigatesDestinationsInPlace && !restoringLocation && patch.route !== undefined && patch.route !== tab.route && !patch.searchQuery
+    if (!opensPagesInPlace() && !restoringLocation && patch.route !== undefined && patch.route !== tab.route && !patch.searchQuery
         && (patch.route === '/search' || patch.route === '/user-space-search' || patch.route === '/hebrewbooks-search')) {
       freshSearchTabs.add(tab.id)
       // The old query would keep the page out of its blank (options card) state.
@@ -1894,7 +2292,7 @@ export const useTabStore = defineStore('tabs', () => {
     if ((patch.route !== undefined && patch.route !== tab.route) || (patch.localFilePath !== undefined && patch.localFilePath !== tab.localFilePath)) {
       delete tab.documentCommentaryPanels
     }
-    if (changesPage && !navigatesDestinationsInPlace) {
+    if (changesPage && !opensPagesInPlace()) {
       if (patch.route === '/books') delete tab.catalogBrowseCategoryId
       if (patch.route === '/notebooks') delete tab.notebooksBrowseCategoryId
       if (patch.route === '/user-space') {
@@ -1979,6 +2377,34 @@ export const useTabStore = defineStore('tabs', () => {
     if (inRecents && isRecentsWorthy(tab) && !isUnlistedSite(tab)) recentLocations.value = recordVisit(recentLocations.value, location)
   }
 
+  /**
+   * The book a tab shows turned out to be a file: the tab goes on as that file's tab, in the SAME history frame (Back
+   * leaves it in one step, never returning to the book that would send it here again), and its recents row takes the
+   * book's place, with the pin and score when the file has no row of its own yet.
+   */
+  function turnBookIntoFile(tabId: string, file: Omit<Tab, 'id'>) {
+    const tab = tabs.value.find((t) => t.id === tabId)
+    if (!tab) return
+    const { bookId } = tab
+    for (const field of POSITION_FIELDS) delete tab[field]
+    delete tab.bookId
+    Object.assign(tab, file)
+    const location = locationFromTab(tab, nextRecentStamp())
+    // The frame is merged into, and a location leaves out what is empty: what the book's frame held is cleared by name.
+    updateCurrentLocation(tabId, {
+      bookId: undefined, tocPath: undefined, position: undefined,
+      localFileHbBookId: undefined, localFileHbBookTitle: undefined, isOtzariaAddin: undefined, ...location,
+    })
+    const isBookRow = (l: RecentLocation) => l.route === '/book-view' && l.bookId === bookId
+    const hasFileRow = recentLocations.value.some((l) => locationKey(l) === locationKey(location))
+    const rows = hasFileRow
+      ? recentLocations.value.filter((l) => !isBookRow(l))
+      : recentLocations.value.map((l) => isBookRow(l)
+        ? { ...location, score: l.score, scoredAt: l.scoredAt, lastVisitedAt: l.lastVisitedAt, ...(l.pinned ? { pinned: true } : {}) }
+        : l)
+    recentLocations.value = recordVisit(rows, location)
+  }
+
   // ── Moving a tab to another desktop window (webview-host/tabMove.ts) ─────────
   // A moved tab arrives exactly like a tab restored after a restart: the entry it
   // carries is what persistTabs would write for it, and nothing transient travels.
@@ -2008,7 +2434,7 @@ export const useTabStore = defineStore('tabs', () => {
     }
     // A moved tab arrives on its own, never as part of a pair (and drops the old model's `pane`).
     const { pane: _oldPane, windowKey: _theirWindow, ...moved } = withoutTransientFields(entry) as Tab & { pane?: unknown }
-    const tab: Tab = { ...moved, id: String(++nextId) }
+    const tab: Tab = { ...moved, id: newTabId() }
     // Into the window the reader is working in (never a main window that was closed).
     if (focusedWindow.value !== '') tab.windowKey = focusedWindow.value
     seedState(tab.id)
@@ -2027,7 +2453,7 @@ export const useTabStore = defineStore('tabs', () => {
   function hasUnsavedEdits(id: string): boolean {
     const bookViewStore = useBookViewStore()
     const pane = splitPaneOf(id)
-    return [id, ...(pane ? [pane.id] : [])].some((one) => bookViewStore.unsavedTitles(one).length > 0)
+    return [id, ...(pane ? [pane.id] : [])].some((one) => bookViewStore.unsavedTitles(one).length > 0 || bookViewStore.runningReplacesOf([one]).length > 0)
   }
 
   // Home is not unique: every "new tab" gesture gets its own home tab, exactly as a
@@ -2042,15 +2468,15 @@ export const useTabStore = defineStore('tabs', () => {
   //
   // openInNewTab (default false):
   //   false — replace the current tab in place (home tiles)
-  //   true  — open a new tab (nav dropdown, Ctrl+1..9, F1), unless the current tab is
+  //   true  — open a new tab (nav dropdown, Alt+1..9, F1), unless the current tab is
   //           home, in which case replace it rather than leaving an empty home behind
   //
   // Settings is the ONE route unique across tabs — see SINGLE_TAB_ROUTES below.
   // Every other destination may be opened any number of times: each tab may hold
   // its own מילון or לוח שנה.
   //
-  // Under VSTO (and dev, which mirrors it) every destination navigates in place instead:
-  // the task pane shows a single tab, so there is nowhere for a new one to go. That
+  // In single tab mode (Word's pane, dev) every destination navigates in place instead:
+  // the pane shows a single tab, so there is nowhere for a new one to go. That
   // overrides openInNewTab — it is the only way the single-tab pane can honour it.
 
   // Routes that may exist in at most one tab per pane. Opening one while it is
@@ -2070,7 +2496,7 @@ export const useTabStore = defineStore('tabs', () => {
     // two tabs may each hold their own מילון, exactly as a browser lets you open
     // two dictionary tabs.
     if (SINGLE_TAB_ROUTES.includes(route)) {
-      const existing = tabs.value.find((t) => t.route === route)
+      const existing = reachableTabs().find((t) => t.route === route)
       // Already the active tab: switching would be a no-op, but falling through
       // would open a second copy, so stop here either way.
       if (existing) {
@@ -2082,7 +2508,7 @@ export const useTabStore = defineStore('tabs', () => {
     // Replacing an empty home tab is never worth a new tab — there is nothing to lose.
     const onHome = activeTab.value.route === '/'
 
-    if (openInNewTab && !onHome && !navigatesDestinationsInPlace) {
+    if (openInNewTab && !onHome && !opensPagesInPlace()) {
       openTab(patch)
       return
     }
@@ -2096,6 +2522,8 @@ export const useTabStore = defineStore('tabs', () => {
     focusedWindow,
     extraWindowKeys,
     tabsIn,
+    reachableTabs,
+    keepsTabForLater,
     activeIdIn,
     focusWindow,
     moveTabToWindow,
@@ -2106,6 +2534,7 @@ export const useTabStore = defineStore('tabs', () => {
     splitTab,
     openSplitPane,
     closeSplitPane,
+    otherPaneOf,
     showBeside,
     setSplitRatio,
     keyTabOf,
@@ -2150,12 +2579,17 @@ export const useTabStore = defineStore('tabs', () => {
     tabOrStandIn,
     updateTabWithoutHistory,
     stampPlaceholderFile,
+    turnBookIntoFile,
     openNewHomeTab,
     navigateToDestination,
     consumeFreshSearch,
     getLastReadPos,
     setLastReadPos,
-    getTabViewState,
+    // The panes of a shared list have one stored record a tab: this pane's own place comes first.
+    getTabViewState: (tabId: string) => {
+      const own = sharesTabList ? peekTabViewState(tabId) : null
+      return own ? Promise.resolve(own) : getTabViewState(tabId)
+    },
     setTabViewState: setTabViewStateTracked,
     getBookViewState,
     setBookViewState: setBookViewStateTracked,

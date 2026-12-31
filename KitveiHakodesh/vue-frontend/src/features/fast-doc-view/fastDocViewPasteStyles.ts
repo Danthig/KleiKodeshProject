@@ -1,8 +1,7 @@
 /**
  * The paragraph styles clipboard HTML brings beside h1-h6. Word writes every style its copy uses as a CSS rule in the HTML's
  * head: a built-in one under its own class (`p.MsoQuote`), any other under its id with its name in `mso-style-name`. The rule is
- * read as text: the browser's CSSOM drops Word's mso-* properties. The notebook's own copy has no head (Chromium may clean what a
- * page writes to the clipboard), so the first paragraph of a style carries the same rule in `data-word-style` (DocxClipboardHtml.cs).
+ * read as text: the browser's CSSOM drops Word's mso-* properties. The notebook's own copy has the same sheet (DocxClipboardHtml.cs).
  *
  * A style is a name and a look, only what differs from Normal's rule, so the rest stays the notebook's own text look. The
  * service adds it to a notebook that has no style of that name; one that has it keeps its own look (Word's "Use Destination
@@ -22,6 +21,10 @@ export interface PasteStyleSheet {
   paragraphStyle(element: Element): FastDocViewPastedStyle | undefined
   /** The declarations of an inline element's character style ('' when it has none). */
   inlineCss(element: Element): string
+  /** The Word name of a table's style. */
+  tableStyle(table: Element): string | undefined
+  /** The declarations of a table's or a cell's class ('' when it has none), after a `;`: a spreadsheet's look of its cells is there. */
+  cellCss(element: Element): string
 }
 
 /** One declaration's value in CSS text (Word's mso-* included). */
@@ -43,9 +46,9 @@ function nameOf(css: string): string {
 const NOT_IN_XML = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}-${String.fromCharCode(159)}]|[\\uFFFE\\uFFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]`, 'g')
 
 /** Word's largest measure, 22 inches: anything beyond is cut to it. */
-const MAX_TWIPS = 31680
+export const MAX_TWIPS = 31680
 const TWIPS: Record<string, number> = { pt: 20, px: 15, in: 1440, cm: 1440 / 2.54, mm: 1440 / 25.4, pc: 240 }
-function twipsOf(css: string | null | undefined): number | undefined {
+export function twipsOf(css: string | null | undefined): number | undefined {
   const match = /^(-?\d*\.?\d+)(pt|px|in|cm|mm|pc)?$/i.exec(css?.trim() ?? '')
   if (!match || (!match[2] && Number(match[1]) !== 0)) return undefined
   const twips = Math.round(Number(match[1]) * (TWIPS[match[2]?.toLowerCase() ?? 'pt'] ?? 20)) || 0
@@ -85,10 +88,12 @@ function lookOfRule(css: string, colorOf: (css: string) => string | null): Look 
   look.color = (color && colorOf(color)) || undefined
   const background = declaration(css, 'background-color') ?? declaration(css, 'background')
   look.shading = (background && colorOf(background.split(/\s+/)[0]!)) || undefined
-  look.fontName = familyOf(declaration(css, 'font-family'))
-  look.bidiFontName = familyOf(declaration(css, 'mso-bidi-font-family')) ?? look.fontName
-  look.sizeHalfPoints = halfPointsOf(declaration(css, 'font-size'))
-  look.bidiSizeHalfPoints = halfPointsOf(declaration(css, 'mso-bidi-font-size')) ?? look.sizeHalfPoints
+  // the plain ones are both scripts', but where Word's names say one's own (a right-to-left style of our copy says the Latin letters' so)
+  const family = familyOf(declaration(css, 'font-family')), size = halfPointsOf(declaration(css, 'font-size'))
+  look.fontName = familyOf(declaration(css, 'mso-ascii-font-family')) ?? family
+  look.bidiFontName = familyOf(declaration(css, 'mso-bidi-font-family')) ?? family
+  look.sizeHalfPoints = halfPointsOf(declaration(css, 'mso-ansi-font-size')) ?? size
+  look.bidiSizeHalfPoints = halfPointsOf(declaration(css, 'mso-bidi-font-size')) ?? size
   // CSS names the side, w:jc the paragraph's start (left) or end (right)
   const align = declaration(css, 'text-align')?.toLowerCase()
   if (align === 'center') look.alignment = 'center'
@@ -131,15 +136,14 @@ export function readPasteStyleSheet(document: Document, colorOf: (css: string) =
       after = at + 1
       open = -1
       for (const selector of selectors.split(',')) {
-        const match = /^\s*(p|span)\.([^\s.:#>[\]]+)\s*$/i.exec(selector)
+        const match = /^\s*(p|span|table|td)?\.([^\s.:#>[\]]+)\s*$/i.exec(selector)
         if (!match) continue
-        const key = `${match[1]!.toLowerCase()}.${match[2]}`
+        const key = `${match[1]?.toLowerCase() ?? ''}.${match[2]}`
         const before = rules.get(key)
         rules.set(key, (before ? `${before};` : '') + declarations)
       }
     }
   }
-  for (const carrier of document.querySelectorAll('p[data-word-style][class]')) rules.set(`p.${carrier.classList[0]}`, carrier.getAttribute('data-word-style')!)
 
   const normal = lookOfRule(rules.get('p.MsoNormal') ?? '', colorOf)
   function styleOfClass(className: string): FastDocViewPastedStyle | undefined {
@@ -164,6 +168,18 @@ export function readPasteStyleSheet(document: Document, colorOf: (css: string) =
     inlineCss(element) {
       let css = ''
       if (rules.size) for (const className of element.classList) { const rule = rules.get(`span.${className}`); if (rule) css += `;${rule}` }
+      return css
+    },
+    tableStyle(table) {
+      for (const className of table.classList) {
+        const name = nameOf(declaration(rules.get(`table.${className}`) ?? '', 'mso-style-name')?.split(/\\?,/)[0] ?? '')
+        if (name) return /^(table normal|normal table)$/i.test(name) ? undefined : name
+      }
+      return undefined
+    },
+    cellCss(element) {
+      let css = ''
+      if (rules.size) for (const className of element.classList) for (const key of [`${element.tagName.toLowerCase()}.${className}`, `.${className}`]) { const rule = rules.get(key); if (rule) css += `;${rule}` }
       return css
     },
   }

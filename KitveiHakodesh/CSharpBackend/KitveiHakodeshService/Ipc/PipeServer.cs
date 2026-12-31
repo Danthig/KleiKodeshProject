@@ -112,6 +112,11 @@ public sealed class PipeServer(
                 double startedAt = IpcTiming.Now();
                 byte[]? request = await FrameProtocol.ReadFrameAsync(pipe, ct);
                 if (request is null) return; // client closed without sending
+                if (WindowsServiceMode.IsWindowsService && DtSearchAsUser.Refusal(request, pipe) is { } refusal)
+                {
+                    await FrameProtocol.WriteFrameAsync(pipe, RpcResponse.Err(refusal), ct);
+                    return;
+                }
                 IpcTiming.Request? timing = IpcTiming.Begin(request, acceptedAt, startedAt);
 
                 // Streaming ops push MANY frames over this one connection (the connection
@@ -124,7 +129,7 @@ public sealed class PipeServer(
                     return;
                 }
 
-                byte[] response = await dispatcher.DispatchAsync(request, ct);
+                byte[] response = await dispatcher.DispatchAsync(request, ct, stop => FrameProtocol.WaitForCloseAsync(pipe, stop));
                 timing?.Answered();
                 await FrameProtocol.WriteFrameAsync(pipe, response, ct);
                 timing?.Written();

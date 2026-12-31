@@ -6,6 +6,8 @@ import { showToast, dismissToast } from '@/composables/useToast'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { savePdfAs, writePdfFile, writePdfTail, type SavePdfAsContent } from '@/webview-host/bridge'
 import { draftAsTail, type PdfDraft } from './pdfDraft'
+import { usePdfReadOnlyPrompt } from './usePdfReadOnlyPrompt'
+import { oneSaveAtATime } from '@/utils/oneSaveAtATime'
 import type { PdfScroller } from './usePdfScroller'
 import type { PdfOutlineEdit } from './usePdfOutlineEdit'
 import type { PdfNotes } from './usePdfNotes'
@@ -54,11 +56,14 @@ export function usePdfSave(
   const hostWindow = useHostWindow()
   const annotationsDirty = shallowRef(false)
   const busy = shallowRef(false)
+  const readOnlyPrompt = usePdfReadOnlyPrompt()
 
   watch(pdf.pdfDocument, (doc) => {
     annotationsDirty.value = false
     if (!doc) return
     const storage = doc.annotationStorage
+    // Edits made while the document was still loading (on its saved start pages) came before this.
+    annotationsDirty.value = storage.modified
     const prevSet = storage.onSetModified
     const prevReset = storage.onResetModified
     storage.onSetModified = () => { annotationsDirty.value = true; prevSet?.() }
@@ -137,10 +142,15 @@ export function usePdfSave(
   /** The recovery draft's section build in progress: a Save starts after it (both stage the notes into the same storage keys). */
   let draftBuild: Promise<void> = Promise.resolve()
 
+  /** The run under way, or the last one: over when nothing is written any more. */
+  let running: Promise<boolean> = Promise.resolve(true)
   async function run(work: () => Promise<boolean>): Promise<boolean> {
     await draftBuild
     if (busy.value) return false
     busy.value = true
+    return running = written(work)
+  }
+  async function written(work: () => Promise<boolean>): Promise<boolean> {
     showToast(t('pdfReader.saveDoc.saving'), { duration: 0 })
     try {
       return await work()
@@ -153,35 +163,43 @@ export function usePdfSave(
     }
   }
 
-  /** Save into the open file. No file (a downloaded or embedded document): Save As. True once written. */
-  async function save(): Promise<boolean> {
+  /** Save into the open file. No file (a downloaded or embedded document): Save As. True once written. One asked for while it runs joins it. */
+  const save = oneSaveAtATime(() => dirty.value, async () => {
+    while (busy.value) await running      // (a copy is being written: this one goes after it)
+    return saveNow()
+  })
+  async function saveNow(): Promise<boolean> {
     const doc = pdf.pdfDocument.value
     const path = file.filePath()
     const url = file.url()
     if (!doc) return false
     if (!path || !url) return saveAs()
     if (!dirty.value) return true
-    return run(async () => {
-      if (pagesEdited.value) {
+    // A file marked read-only: the reader may save a copy instead (after this run ends: one at a time).
+    let copyInstead = false
+    const saved = await run(async () => {
+      // Built anew for each attempt: what changed while the read-only question was open is in it.
+      const outcome = await readOnlyPrompt.write(async (clearReadOnly) => {
+        const current = pdf.pdfDocument.value
+        if (!current) return 'the document was closed'
         // A document built from page edits: the whole file is new.
-        const bytes = await engineSave<Uint8Array>(doc, {})
-        const error = await writePdfFile(path, bytes)
-        if (error) throw new Error(error)
-        await reopenFromDisk(url)
-        showToast(t('pdfReader.saveDoc.saved'))
-        return true
-      }
-      const build = engineSave<SaveSection>(doc, { sectionOnly: true })
-      draftBuild = build.then(() => undefined, () => undefined)
-      const section = await build
-      if (section.data.length) {
-        const error = await writePdfTail(path, section.start, section.data, section.anchor, section.length)
-        if (error) throw new Error(error)
-      }
+        if (pagesEdited.value) return writePdfFile(path, await engineSave<Uint8Array>(current, {}), clearReadOnly)
+        const build = engineSave<SaveSection>(current, { sectionOnly: true })
+        draftBuild = build.then(() => undefined, () => undefined)
+        const section = await build
+        if (!section.data.length) return null
+        return writePdfTail(path, section.start, section.data, section.anchor, section.length, clearReadOnly)
+      }, {
+        onAsk: dismissToast,
+        onResume: () => showToast(t('pdfReader.saveDoc.saving'), { duration: 0 }),
+      })
+      copyInstead = outcome === 'copy'
+      if (outcome !== 'written') return false
       await reopenFromDisk(url)
       showToast(t('pdfReader.saveDoc.saved'))
       return true
     })
+    return copyInstead ? saveAs() : saved
   }
 
   /** Save to a file the reader picks; the tab then shows that file. True once written. */
@@ -301,7 +319,7 @@ export function usePdfSave(
     pagesEditedDoc.value = edited ? pdf.pdfDocument.value : null
   }
 
-  return { dirty, contentDirty, busy, canSave, canSaveAs, save, saveAs, withEditsStaged, showEditedPages, draftSection, saveRecoveredCopy }
+  return { dirty, contentDirty, busy, canSave, canSaveAs, save, saveAs, withEditsStaged, showEditedPages, draftSection, saveRecoveredCopy, readOnlyPrompt }
 }
 
 export type PdfSave = ReturnType<typeof usePdfSave>

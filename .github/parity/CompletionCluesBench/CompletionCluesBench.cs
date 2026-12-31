@@ -7,11 +7,14 @@
 // A shown suggestion is RIGHT when its words are the quote's next words (niqqud, quote marks and
 // punctuation left out); a right one is accepted (the typing jumps past its words).
 // Args: <seforim.db> <work dir> <docx>          the bench
+//       <seforim.db> <work dir> <sample.txt> <part>/<parts>   a library sample, only every <parts>-th document from <part> on (0/1: all). Its counts are
+//                                              one COUNTS line; sum_parts.py makes the TOTAL lines out of the parts' (a single part's too)
 //       quotes <docx>                          only list the quotes found (local check)
 // Log lines to read: QUOTES, CLUE, TOTAL, TIME, BOOK, WRONG.
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using System.Xml.Linq;
 using FtsLib.Index;
 using KitveiHakodesh.Core.SeforimDb;
@@ -86,7 +89,7 @@ static class CompletionCluesBench
         using var con = new SqliteConnection($"Data Source={db};Mode=ReadOnly");
         con.Open();
 
-        if (sample) return LibrarySample(index, catalog, queries, bases, docx);
+        if (sample) return LibrarySample(index, catalog, queries, bases, docx, args[3]);
         var none = new Stats(); var withClue = new Stats();
         // warm-up: first open/search pays file loads
         using (var warm = index.OpenCompletion(new CompletionOptions { Ranks = SeforimDbFtsIndexCoordinator.BuildCompletionRanks(Clues.Clue.None, null, bases) }))
@@ -112,9 +115,9 @@ static class CompletionCluesBench
     /// <summary>
     /// Every quote of the sample typed letter by letter as the app does: the document's book from its
     /// path, the paragraph before as context, the clue read before each quote. Documents run in parallel.
-    /// Prints per quote whether the first suggestion was right (F+), wrong (F-) or none came (-).
+    /// Only the documents of this part ("1/4": the 2nd, 6th, 10th ...). Prints per quote whether the first suggestion was right (F+), wrong (F-) or none came (-).
     /// </summary>
-    static int LibrarySample(FtsSeforimIndex index, SeforimDbCatalogIndex catalog, SeforimDbQueries queries, List<List<long>> bases, string file)
+    static int LibrarySample(FtsSeforimIndex index, SeforimDbCatalogIndex catalog, SeforimDbQueries queries, List<List<long>> bases, string file, string part)
     {
         var baseSet = new HashSet<long>(bases.SelectMany(b => b));
         List<long> CommentariesOf(long b) { lock (queries) return queries.ReadCompletionCommentaries(b); }   // one reader for all threads
@@ -126,8 +129,43 @@ static class CompletionCluesBench
             else if (line.StartsWith("@@")) prevPara = line[2..];
             else if (docs.Count > 0) docs[^1].Paras.Add((prevPara.Length > 400 ? prevPara[^400..] : prevPara, line));
         }
+        var partOf = part.Split('/').Select(int.Parse).ToArray(); int all = docs.Count;
+        if (partOf is not [>= 0, > 0] || partOf[0] >= partOf[1]) throw new ArgumentException("part: " + part);
+        docs = docs.Where((_, i) => i % partOf[1] == partOf[0]).ToList();
+        static string Loose(string w) => new string(w.Where(c => c != 'י' && c != 'ו').Select(c => c switch { 'ך' => 'כ', 'ם' => 'מ', 'ן' => 'נ', 'ף' => 'פ', 'ץ' => 'צ', _ => c }).ToArray());
+        static bool SamePassage(List<string> got, List<string> expect)
+        {
+            int n = Math.Min(got.Count, expect.Count); if (n == 0) return false;
+            if (Loose(got[0]) != Loose(expect[0])) return false;
+            var e = expect.Take(n + 2).Select(Loose).ToHashSet();
+            return got.Take(n).Count(g => e.Contains(Loose(g))) * 2 >= n + 1;
+        }
+        // what kind of rank offered it: right / wrong passage per kind (clue, clue group, notebook, its commentaries, base group, library)
+        var byKind = new System.Collections.Concurrent.ConcurrentDictionary<string, long[]>();
+        static List<string> KindsOf(Clues.Clue clue, List<long> nb, List<List<long>> bases)
+        {
+            var k = new List<string>();
+            if (clue.Books.Count > 0) k.Add("clue books");
+            foreach (int g in clue.Groups) if (g < bases.Count && bases[g].Count > 0) k.Add($"clue group {g}");
+            if (nb is { Count: > 0 }) { k.Add("notebook book"); if (nb.Count > 1) k.Add("notebook commentaries"); }
+            for (int g = 0; g < bases.Count; g++) if (bases[g].Count > 0) k.Add($"base group {g}");
+            k.Add("library");
+            return k;
+        }
+        string order = Environment.GetEnvironmentVariable("BENCH_RANK_ORDER") ?? "default";
+        Console.WriteLine($"MODE rank order: {order}");
+        List<T> Reorder<T>(List<T> items, List<string> kinds)
+        {
+            int c = kinds.IndexOf("notebook commentaries");
+            if (c < 0 || order == "default") return items;
+            var list = items.ToList(); var item = list[c]; list.RemoveAt(c);
+            if (order == "commlast") list.Insert(list.Count - 1, item);   // after the base groups, before the library
+            return list;                                                   // "nocomm": left to the library rank
+        }
+        long passageShown = 0, passageQuotes = 0, keysToPassage = 0, quoteKeys = 0;
         static string Norm(string w) => new string(w.Where(char.IsLetter).ToArray());
         var lines = new string[docs.Count];
+        long[] okAt = new long[9];   // [n]: shown keystrokes whose first n offered words are all right (offer cut to n words)
         long[] byR = new long[7], byW = new long[7], fR = new long[7], fW = new long[7];   // by quote words already typed (6 = 6+): every shown keystroke, and the first one
         long keys = 0, shown = 0, right = 0, wrong = 0, firstRight = 0, firstWrong = 0, firstWord = 0, none = 0, withBook = 0;
         bool anchorQuote = Environment.GetEnvironmentVariable("BENCH_ANCHOR_QUOTE") == "1";
@@ -153,7 +191,7 @@ static class CompletionCluesBench
                     if (body.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 4) { open = close; continue; }
                     string ctx = para[..(open + 1)];
                     var words = body.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Norm).ToList();
-                    string first = "-", detail = ""; int qr = 0, qw = 0; LibraryCompletion session = null; string key = "";
+                    bool passageSeen = false; Interlocked.Add(ref quoteKeys, body.Length); string first = "-", detail = ""; int qr = 0, qw = 0; LibraryCompletion session = null; string key = "";
                     for (int pos = 1; pos <= body.Length; pos++)
                     {
                         string text = ctx + body[..pos]; Interlocked.Increment(ref keys);
@@ -165,7 +203,7 @@ static class CompletionCluesBench
                         int typedWords = body[..pos].Split(' ', StringSplitOptions.RemoveEmptyEntries).Length - (char.IsWhiteSpace(body[pos - 1]) ? 0 : 1);
                         int minWords = anchorQuote ? Math.Max(2, typedWords) : 2;
                         string want = clue.Key + "#" + minWords;
-                        if (session == null || key != want) { session?.Dispose(); session = index.OpenCompletion(new CompletionOptions { Ranks = SeforimDbFtsIndexCoordinator.BuildCompletionRanks(clue, nb, bases), MinWords = minWords }); key = want; }
+                        if (session == null || key != want) { session?.Dispose(); session = index.OpenCompletion(new CompletionOptions { Ranks = Reorder(SeforimDbFtsIndexCoordinator.BuildCompletionRanks(clue, nb, bases), KindsOf(clue, nb, bases)), MinWords = minWords }); key = want; }
                         if (session == null) break;   // no index
                         var r = session.Complete(text);
                         if (r == null || r.Words.Count == 0) continue;
@@ -175,6 +213,13 @@ static class CompletionCluesBench
                         var got = r.Words.Select(Norm).ToList();
                         int k = 0; while (k < got.Count && k < expect.Count && got[k] == expect[k]) k++;
                         bool ok = k == got.Count || k == expect.Count;
+                        var kinds = Reorder(KindsOf(clue, nb, bases), KindsOf(clue, nb, bases));
+                        string kind = r.Rank >= 0 && r.Rank < kinds.Count ? kinds[r.Rank] : "rank " + r.Rank;
+                        bool samePassage = SamePassage(got, expect);
+                        var tally = byKind.GetOrAdd((passageSeen ? "later " : "before right ") + kind, _ => new long[2]);
+                        Interlocked.Increment(ref tally[samePassage ? 0 : 1]);
+                        if (samePassage) { Interlocked.Increment(ref passageShown); if (!passageSeen) { passageSeen = true; Interlocked.Increment(ref passageQuotes); Interlocked.Add(ref keysToPassage, pos); } }
+                        for (int n = 1; n <= 8; n++) if (k >= Math.Min(n, Math.Min(got.Count, expect.Count))) Interlocked.Increment(ref okAt[n]);
                         int b = Math.Min(done, 6);
                         Interlocked.Increment(ref (ok ? byR : byW)[b]);
                         if (first == "-") Interlocked.Increment(ref (ok ? fR : fW)[b]);
@@ -197,8 +242,15 @@ static class CompletionCluesBench
         });
         foreach (var l in lines) Console.Write(l);
         Console.WriteLine();
-        Console.WriteLine($"TOTAL sample | documents {docs.Count} (book from path {withBook}) | quotes {firstRight + firstWrong + none}: first suggestion right {firstRight}, wrong {firstWrong} (first word right {firstWord}), none {none} | keystrokes {keys} shown {shown} right {right} wrong {wrong}");
-        for (int b = 0; b < 7; b++) Console.WriteLine($"TOTAL words typed {b}{(b == 6 ? "+" : "")}: first suggestion right {fR[b]} wrong {fW[b]} | keystrokes right {byR[b]} wrong {byW[b]}");
+        var counts = new Dictionary<string, object>   // sums over the documents: the parts' add up to the whole's
+        {
+            ["documents"] = docs.Count, ["withBook"] = withBook, ["firstRight"] = firstRight, ["firstWrong"] = firstWrong, ["firstWord"] = firstWord, ["none"] = none,
+            ["keys"] = keys, ["shown"] = shown, ["right"] = right, ["wrong"] = wrong,
+            ["fR"] = fR, ["fW"] = fW, ["byR"] = byR, ["byW"] = byW, ["okAt"] = okAt,
+            ["passageShown"] = passageShown, ["passageQuotes"] = passageQuotes, ["keysToPassage"] = keysToPassage, ["quoteKeys"] = quoteKeys,
+            ["byKind"] = new SortedDictionary<string, long[]>(byKind, StringComparer.Ordinal),
+        };
+        Console.WriteLine("COUNTS " + JsonSerializer.Serialize(new { part = partOf[0], parts = partOf[1], sampleDocuments = all, counts }));
         Console.WriteLine($"TIME typing {sw.Elapsed.TotalMinutes:F1} min");
         return 0;
     }

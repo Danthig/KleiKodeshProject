@@ -1,5 +1,6 @@
-import type { FastDocViewApi, FastDocViewScanState, FastDocViewSection, FastDocViewSummary } from '@/webview-host/fastDocViewApi'
-import type { FastDocViewReplacedRange, FastDocViewTextChange } from './fastDocViewTextChange'
+import type { PagedEditReach } from '@fast-doc-view-paged'
+import type { FastDocViewApi, FastDocViewScanState, FastDocViewSection, FastDocViewSummary, FastDocViewBlocks } from '@/webview-host/fastDocViewApi'
+import type { FastDocViewReplacedRange, FastDocViewTextChange, FastDocViewTextChanges } from './fastDocViewTextChange'
 import { fastDocViewFileKey } from './fastDocViewFileKey'
 import { logged } from '@/utils/errorLog'
 
@@ -42,20 +43,26 @@ interface SharedOpen {
  * What an edit changed in a copy, under the same id: blocks [first, oldLast] became [first, newLast] (the blocks after
  * moved by newLast - oldLast), or the whole content (`blockCount` blocks now).
  */
+export interface FastDocViewCellsMoved { added: number; removed: number }
 export type FastDocViewContentChange =
   /** `version`: the copy's version with this change in it (FastDocViewBlocks.version); the steps of one undo have the same */
   /** `origin`: the view that drew the edit itself (it knows the change already) */
   /** `notesChanged`: the notes changed too (made, deleted, renumbered): the notes are listed again; 'text': only what a note says, the list is the same */
   /** `madeBy`: the view whose editor made the edit, drawn or not (its own splices move its editor's places) */
-  /** `renumbersLists`: list items changed (a level, a list): the blocks after may show other numbers, though none moved */
+  /** `cells`: how many table cells came and how many went, by the file (not told: not known) */
   /** `outlineKept`: typing in a paragraph that is no heading and was none: the headings hold, and the lengths but for its own */
-  /** `renumbersFrom`: the same, from this block on (the file tells where: an undo, a letter that makes its paragraph a list item) */
+  /** `reach`: what else reads otherwise, by the numbering after the edit (a list's numbers after it, a note's, a field): every other block is kept */
   /** `changedBlocks`: an edit in place (the count kept) - the blocks it really changed, [first, last] pairs ascending (bounded). */
   /** `replaced`: the one change over paragraphs the edit made (an Enter, a join, a replace), from `first` on: places in them go with their letters */
-  /** `textChange`: the edit changed no block's text ('none'), or that of the one block `first` alone, there (another view's typing and carets in it move with it). */
-  | { kind: 'blocks'; version: number; first: number; oldLast: number; newLast: number; origin?: unknown; madeBy?: unknown; notesChanged?: boolean | 'text'; renumbersLists?: boolean; renumbersFrom?: number; changedBlocks?: readonly number[]; outlineKept?: boolean; textChange?: FastDocViewTextChange | 'none'; replaced?: FastDocViewReplacedRange }
+  /** `drawn`: changed blocks as the file draws them with this change in it (the edit's reply brought them): kept, not asked for again */
+  /** `textChanges`: the edit changed no block's text ('none'), or that of the one block `first` alone, there (another view's typing and carets in it move with it). */
+  /** `changeIn`: beside `textChanges` 'none', the one block whose text the edit did change, with what has a place and no letter put in there (a note's mark, what an undo brought back) */
+  /** `isTextUnknown`: an undo or a redo of changes at several places: what stands in its blocks is to be read */
+  | { kind: 'blocks'; version: number; first: number; oldLast: number; newLast: number; origin?: unknown; madeBy?: unknown; notesChanged?: boolean | 'text'; reach?: PagedEditReach; changedBlocks?: readonly number[]; cells?: FastDocViewCellsMoved; outlineKept?: boolean; textChanges?: FastDocViewTextChanges | 'none'; isTextUnknown?: boolean; changeIn?: { block: number; changes: FastDocViewTextChanges }; replaced?: FastDocViewReplacedRange; drawn?: FastDocViewBlocks }
   /** `origin` on 'all': a view's own drawn edit that came back as the whole content (a reopen, an edit with no block); `drawnShift`: the blocks it drew (+1 Enter, -1 join) */
-  | { kind: 'all'; version: number; blockCount: number; notesChanged?: boolean | 'text'; origin?: unknown; madeBy?: unknown; drawnShift?: number }
+  | { kind: 'all'; version: number; blockCount: number; notesChanged?: boolean | 'text'; origin?: unknown; madeBy?: unknown; drawnShift?: number; cells?: FastDocViewCellsMoved }
+  /** headers and footers, every block stays: those whose text changed (null: any may have); `othersShown`: the sections may show others too */
+  | { kind: 'headers'; version: number; stories: readonly number[] | null; othersShown: boolean }
 
 /** One holder's hold on a shared copy. */
 export interface SharedOpenHandle {
@@ -175,7 +182,7 @@ class SharedOpenHandleImpl implements SharedOpenHandle {
   noteContentChanged(change: FastDocViewContentChange): void {
     if (this.released) return
     const current = this.entry.summary!
-    const count = change.kind === 'all' ? change.blockCount : current.blockCount + change.newLast - change.oldLast
+    const count = change.kind === 'headers' ? current.blockCount : change.kind === 'all' ? change.blockCount : current.blockCount + change.newLast - change.oldLast
     this.entry.summary = { ...current, version: change.version, ...(count !== current.blockCount ? { blockCount: count, knownBlockCount: count } : {}) }
     for (const other of [...this.entry.handles]) if (other !== this) other.tellContentChanged(change)
   }
@@ -287,7 +294,7 @@ export function cancelSharedOpen(api: FastDocViewApi, openId: string): void {
   }
 }
 
-/** For tests: how many views hold the copy of `documentId` (0 when it is closed). */
+/** How many hold the copy of `documentId` (0 when it is closed): each view of it, and the notebook editing it. */
 export function sharedOpenHolders(api: FastDocViewApi, documentId: string): number {
   return registryOf(api).byId.get(documentId)?.holders ?? 0
 }

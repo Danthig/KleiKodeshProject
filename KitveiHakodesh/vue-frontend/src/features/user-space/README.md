@@ -4,7 +4,7 @@ UserSpace (אזור אישי): the user's own catalog, built from folders they a
 
 **Only the roots are stored** (`stores/userSpaceStore.ts`, IDB `app-user-space`). Everything under a root is read when opened: a catalog root is filled one folder at a time from Core like the catalog page (`getCategoryContents`; a category root's title and count via `getCategoryChain`; book details per rendered row), never the whole catalog; a computer root is filled one level at a time from the service (`listLocalFolder` → Core `LocalFolderListing`, openable files only).
 
-**UserSpacePage.vue** - the catalog page's shape: `BookCatalogTitleBar` and the four catalog views (list / cards / tiles / tree), with its own view setting (`settingsStore.userSpaceView`). Add buttons sit in the bar's `actions` slot; remove shows while the path is inside a root (flat views).
+**UserSpacePage.vue** - the catalog page's shape: `BookCatalogTitleBar` and the four catalog views (list / cards / tiles / tree), with its own view setting (`settingsStore.userSpaceView`). Add buttons sit in the bar's `actions` slot; an "Add folder" item (`addItem`, drawn by each view as one of its own items) closes the root list and opens the computer folder picker; remove shows while the path is inside a root (flat views).
 
 **useUserSpace.ts** - builds the catalog-shaped tree (computer folders are `CategoryNode`s with `files`), the browse path, and lazy loading of catalog and computer folders alike (`ensureLoaded`, called on enter and on the tree's `expandFolder`). The picker (UserSpaceCatalogPicker) also loads each catalog folder when entered; a whole-catalog root searches as the top-level ids from `getCategoryContents(null)`.
 
@@ -15,6 +15,40 @@ UserSpace (אזור אישי): the user's own catalog, built from folders they a
 **Files in every view** show their modified date in Hebrew letters (`formatHebrewDay`; on tiles in the tooltip only) and, on hover or keyboard highlight, copy path / show in Explorer / open in the default program (`book-catalog/fileActions.ts`; rows `FileRowSide.vue`, tiles `FileTileActions.vue`, cards `extraActions`). The dates come with the listing (`fileDates`) and the search hits (`modifiedDate`, from the file index).
 
 Computer roots are limited to folders file search covers (`checkUserSpaceFolder`): local NTFS drives, not excluded, not a skipped system folder.
+
+## The catalog and the indexes: one list of folders
+
+The catalog (the roots) is the list; an index is something a folder in it can have (`useUserSpaceIndexes.ts`, rules in
+`userSpaceIndexRules.ts`). Indexing a folder in "index management" adds it to the catalog; a folder indexed before that joins it when
+either page opens. Adding a folder to the catalog does not index it: a passing banner offers to, and its row has an index button beside
+remove. "Index management" lists every computer folder of the catalog, indexed or not. While an index builds or reads PDF texts its row has a pause button, and a resume button once paused (as the HebrewBooks panel). The content search's filter
+lists the catalog folders too, in UserSpace's order: a computer folder without a built index starts unchecked, and is checked once its index is built
+(user, 2026-12-30), unless the user unchecked it. Checked before that, its files are read one by one. The folder button searches any folder once. After a search the filter is the same tree, whole: rows show their hits
+(`folderFilterTree.ts`), none is hidden (user, 2026-12-28). Removing a folder from the catalog deletes its index, unless another catalog folder inside it
+uses it; removing only the index leaves the folder in the catalog. The HebrewBooks folder's own index is left out
+(`isHebrewBooks`) unless the user adds that folder. An indexed folder file search does not cover (a network drive) joins the catalog too:
+it can be browsed, but the catalog's name search does not reach it.
+
+## The text search: folder by folder, in UserSpace's order
+
+Each folder's results stand by themselves, in the order of the folders (user, 2026-12-30): `folderSearchSteps.ts` makes the
+steps, `useFolderTextSearch.runSteps` runs them. A computer folder goes through its index, or file by file (the
+service is asked once for all indexed folders, since it keeps only four searches open, and the page divides the hits: `chunkByStep`); a catalog folder through the
+library's own index, looking only in its books (`catalogFolderSearch.ts`, `ftsSearchStream`), so it needs no index of its own. "Best
+match" sorts inside each folder: the scores of the two engines cannot be compared. A folder's results show once: one inside
+another folder of the search is a row and a part of its own, and the outer one leaves its files out. The two boxes still act as nested ones: the
+outer box checks and unchecks the inner folder too, and counts it (`innerRowsOf`, `withInnerRows`; user, 2026-12-31).
+
+In the scope, the filter and the kept results a catalog book is a path, `catalog:\<category ids>\b<book id>` (`catalogPaths.ts`), so
+every rule for files holds for books. Catalog paths never reach the service's disk search. A catalog hit is held as its line and book
+ids; its row is the library search's own (snippet, TOC path, preview), marked with the search's saved matcher. While the library index
+is not ready the catalog folders are left out with a notice and the search goes on by itself once it is; a restored tab keeps the hits
+it had until then.
+
+The first visit with no index asks what the HebrewBooks search asks (`FolderIndexLocationChoice.vue`): build the index, and where to keep it. The answer
+indexes the computer folders already in the catalog; it, and "not now", end on the "index management" tab.
+
+"Index management" also adds catalog folders (the same picker) and lists them.
 
 ## Indexed folder search: kept results, and files that changed
 

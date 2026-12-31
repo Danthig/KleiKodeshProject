@@ -13,6 +13,7 @@ import type { FastDocViewHeading } from '@/webview-host/fastDocViewApi'
 import type { useFastDocViewEditor } from './useFastDocViewEditor'
 import { grownFontSize } from './fastDocViewFontChoices'
 import { useWhenInputRests } from './useWhenInputRests'
+import { selectedText } from './fastDocViewSelectedDrawing'
 
 export type FastDocViewFormatEditor = Pick<ReturnType<typeof useFastDocViewEditor>,
   'captureFormatTarget' | 'pendingFormatHere' | 'caretFormatVersion' | 'firstTextInSelection' | 'selectionLooks' | 'applyRunFormat' | 'applyParagraphStyle' | 'clearFormatting' | 'caretBlock'>
@@ -63,7 +64,7 @@ export function useFastDocViewFormatting(options: {
       return
     }
     looks.value = editor.selectionLooks()
-    selectionBlock.value = editor.captureFormatTarget()?.places?.[0].block ?? editor.caretBlock.value
+    selectionBlock.value = editor.captureFormatTarget(false)?.places?.[0].block ?? editor.caretBlock.value
     const drawn = readRunLooks(selection!)
     // a format sent and not drawn yet, or a caret format (a size or colour set with nothing selected): shown as the text will look
     const pending = editor.pendingFormatHere()
@@ -94,6 +95,18 @@ export function useFastDocViewFormatting(options: {
    * SwTextShell::ExecCharAttr.)
    */
   function showSent(format: FastDocViewRunFormat) {
+    // (later: as it is where the selection is by then, the formats on their way with it; another key may have come, or the caret gone elsewhere)
+    if (isInKey()) setTimeout(() => refreshLooks(), KEY_SHOWN_AFTER_MS)
+    else showSentNow(format)
+  }
+  /**
+   * What the ribbon shows of a command, a key's 50 ms later, as VS Code's (menuService.ts MenuImpl: a context key's change is told after `eventDebounceDelay`, 50; LibreOffice 300,
+   * bindings.cxx SfxBindings::Invalidate, TIMEOUT_FIRST). Sooner it asks for a frame, and till that one is drawn Chromium holds the service's answer back (serviceReplyBuffer.ts): bold by
+   * Ctrl+B was drawn a frame late for its button's sake.
+   */
+  const isInKey = () => hostWindow.event?.type === 'keydown'
+  const KEY_SHOWN_AFTER_MS = 50
+  function showSentNow(format: FastDocViewRunFormat) {
     refreshLooks()
     if (!options.barShown()) return
     runLooks.value = withFormat(runLooks.value, { ...format, growSteps: undefined })      // its steps are counted: refreshLooks has the formats sent
@@ -178,6 +191,13 @@ export function useFastDocViewFormatting(options: {
   const appliedStyle = shallowRef<{ block: number; style: FastDocViewParagraphStyleId } | null>(null)
   watch(headings, () => { appliedStyle.value = null })
 
+  /** Not over an outline read since the command: that one is newer. */
+  function showStyle(block: number, style: FastDocViewParagraphStyleId): void {
+    const read = headings.value, show = () => { if (headings.value === read) appliedStyle.value = { block, style } }
+    if (isInKey()) setTimeout(show, KEY_SHOWN_AFTER_MS)
+    else show()
+  }
+
   /** The caret paragraph's style, from the outline (Heading N = outline level N). */
   const paragraphStyle = computed<FastDocViewParagraphStyleId>(() => {
     const block = selectionBlock.value ?? editor.caretBlock.value
@@ -236,12 +256,12 @@ export function useFastDocViewFormatting(options: {
     editor.applyRunFormat(target, { fontName: name })
     showSent({ fontName: name })
   }
-  /** Word's Grow / Shrink Font (Ctrl+Shift+> / <): each run a step on Word's size list; runs without their own size from the size shown. */
+  /** Grow / Shrink Font (Ctrl+Shift+> / <): each run 2 pt from its own size, as LibreOffice; runs without one from the size shown. */
   function growFont(steps: number) {
     const element = editor.firstTextInSelection()
     // not known (being cleared, several sizes): as its first text is drawn
     const size = runLooksNow().sizePt ?? (element && host.value?.contains(element) ? looksOfRun(element, null).sizePt : null) ?? 11
-    // a caret: the size the text typed next gets (Word's step from the size now, a pending one included)
+    // a caret: the size the text typed next gets (the step from the size now, a pending one included)
     if (hostWindow.getSelection()?.isCollapsed) { applyFontSize(grownFontSize(size, steps)); return }
     format({ growSteps: steps, growBaseHalfPoints: Math.round(size * 2) })
   }
@@ -258,7 +278,8 @@ export function useFastDocViewFormatting(options: {
   function cycleCase() {
     const selection = hostWindow.getSelection()
     if (selection?.isCollapsed) selectWordAtCaret(selection)
-    const text = (selection?.toString() ?? '').slice(0, 4000)
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+    const text = (range ? selectedText(range) : '').slice(0, 4000)
     const letters = text.replace(/[^\p{L}]/gu, '')
     // all lowercase (or no cased letters) -> upper; all uppercase -> Capitalize Each Word, or lower when that changes
     // nothing ("A B": the cycle never sticks); anything else -> lower
@@ -295,7 +316,7 @@ export function useFastDocViewFormatting(options: {
     editor.applyParagraphStyle(target, style === 'Normal' ? null : style)
     // shown at once (the outline catches up a moment later and replaces it, a refused edit included)
     const block = target?.places?.[0].block ?? selectionBlock.value
-    if (block != null && block >= 0 && target) appliedStyle.value = { block, style }
+    if (block != null && block >= 0 && target) showStyle(block, style)
   }
 
   /** Word's Ctrl+Space (character formatting) or Home > Font eraser (`all`: the paragraphs reset to Normal too). */
@@ -305,7 +326,7 @@ export function useFastDocViewFormatting(options: {
     refreshLooks()
     // the paragraph shown as Normal at once (the outline catches up, as applyStyle)
     const block = target?.places?.[0].block ?? selectionBlock.value
-    if (all && block != null && block >= 0 && target) appliedStyle.value = { block, style: 'Normal' }
+    if (all && block != null && block >= 0 && target) showStyle(block, 'Normal')
   }
 
   const ACTIONS: Record<FormatShortcutId, () => void> = {

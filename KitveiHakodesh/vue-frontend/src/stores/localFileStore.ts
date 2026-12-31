@@ -5,6 +5,7 @@ import type { Tab, TabRoute } from './tabStore'
 import { useBookViewStore } from './bookViewStore'
 import {
   openLocalFile,
+  raiseAppWindow,
   restoreHbPdf,
   getHbDownloadProgress,
   // Aliased: the store's own cancelHbDownload (the hbPdfCancelled handler below) would otherwise
@@ -20,6 +21,7 @@ import { serviceCall } from '@/webview-host/serviceClient'
 import { useSeforimLibraryDownload, SeforimLibraryDownloadPhase } from '@/composables/useSeforimLibraryDownload'
 import { useSettingsStore } from './settingsStore'
 import { t } from '@/i18n'
+import { logged } from '@/utils/errorLog'
 import { opensInFastDocView } from '@/utils/fastDocViewFiles'
 
 function stripFileExtension(fileName: string): string {
@@ -27,8 +29,6 @@ function stripFileExtension(fileName: string): string {
   return lastDot > 0 ? fileName.substring(0, lastDot) : fileName
 }
 
-/** A HebrewBooks download that receives no new byte for this long is a hang (aborted, the reason shown). */
-const HB_STALL_MS = 30_000
 /** How long the service may stay idle (not running, no scan yet) before the Talmud scans' download is asked again. */
 const TALMUD_IDLE_RESTART_MS = 5000
 /** Talmud download starts asked at most: a start finding another run busy is a no-op, so it is asked again once that run ends. */
@@ -73,7 +73,7 @@ export const useLocalFileStore = defineStore('localFile', () => {
    * the current tab is home" rule navigateToDestination uses.
    */
   function targetPaneHasOnlyHomeTab(): boolean {
-    const paneTabs = tabStore.tabs.filter((t) => !t.splitOf)
+    const paneTabs = tabStore.reachableTabs().filter((t) => !t.splitOf)
     if (paneTabs.length !== 1 || paneTabs[0]!.route !== '/') return false
     // In-place navigation patches the ACTIVE tab — only claim the home tab
     // when that is what it will hit, otherwise the file would land on nothing.
@@ -103,6 +103,8 @@ export const useLocalFileStore = defineStore('localFile', () => {
 
   // Set of tabIds currently converting — used to ignore results after cancel/navigate/close
   const _converting = new Set<string>()
+  // The file a tab is being given an address for now (restoreTab): a second ask meanwhile registers nothing more
+  const _serving = new Map<string, string>()
 
   // Active HB download progress pollers, keyed by tabId (dev only — the C# service streams the
   // download and we poll its byte progress to update the loading text under the spinner).
@@ -119,23 +121,12 @@ export const useLocalFileStore = defineStore('localFile', () => {
   function startHbProgressPoll(tabId: string, bookId: string) {
     stopHbProgressPoll(tabId)
     const fmtMb = (b: number) => (b / (1024 * 1024)).toFixed(1)
-    // A hang: no new byte for HB_STALL_MS (also a download that never starts). Only the time since the last
-    // byte counts, never the whole download's length, so a big book on a slow line is not a hang.
-    let lastReceived = -1
-    let lastChangeAt = Date.now()
+    // Only shown, never judged here: the service gives up a silent source and tries the next one itself.
     const timer = setInterval(async () => {
       // Stop if the tab is no longer downloading (finished / cancelled / navigated away).
       if (!_converting.has(tabId)) { stopHbProgressPoll(tabId); return }
       const p = await getHbDownloadProgress(bookId)
       if (!_converting.has(tabId)) return
-      const received = p?.active ? p.received : -1
-      if (received !== lastReceived) { lastReceived = received; lastChangeAt = Date.now() }
-      else if (Date.now() - lastChangeAt > HB_STALL_MS) {
-        // Abort it in the service (its own "cancelled" answer is then ignored) and say why on the PDF page.
-        cancelHbDownloadInService(bookId)
-        failHbDownload(tabId, t('stores.downloadStalled'))
-        return
-      }
       if (!p || !p.active) return // not started yet, or briefly between poll and completion
       const text = p.total > 0
         ? `${fmtMb(p.received)} / ${fmtMb(p.total)} MB · ${Math.floor((p.received / p.total) * 100)}%`
@@ -143,6 +134,34 @@ export const useLocalFileStore = defineStore('localFile', () => {
       tabStore.updateTab(tabId, { localFileDownloadProgress: text })
     }, 300)
     _hbProgressTimers.set(tabId, timer)
+  }
+
+  /**
+   * A PDF opened from outside at a page (a link or a launch argument, PdfLink.cs): the tab that shows the file
+   * already goes to the page (PdfReaderPage takes pdfInitialPage), else it opens in a tab of its own.
+   */
+  function openPdfAtPage(filePath: string, page: number | undefined) {
+    // Windows paths: letter case does not matter.
+    const wanted = filePath.toLowerCase()
+    const shown = tabStore.reachableTabs().filter((tab) => tab.route === '/pdf-view' && tab.localFilePath?.toLowerCase() === wanted)
+    const open = shown.find((tab) => tab.id === tabStore.keyTabOf(tabStore.activeTabId)) ?? shown[0]
+    if (open) {
+      if (page) tabStore.updateTabWithoutHistory(open.id, { pdfInitialPage: page })
+      const raised = tabStore.focusedWindow
+      tabStore.switchTab(open.id)
+      tabStore.setKeyPane(open.id)
+      // The host raised the window used last; the tab may be in another.
+      if (tabStore.focusedWindow !== raised) raiseAppWindow(tabStore.focusedWindow).catch(logged('openPdfAtPage: raiseAppWindow'))
+      // Not loaded yet, or the file was missing then (a drive not connected).
+      if (!open.localFileVirtualUrl && !open.localFileConverting) void restoreTab(open.id)
+      return
+    }
+    const fileName = filePath.substring(filePath.lastIndexOf('\\') + 1)
+    const fields = {
+      ...NO_FILE, route: '/pdf-view' as TabRoute, title: stripFileExtension(fileName), localFileName: fileName, localFilePath: filePath,
+      isOtzariaAddin: false, pdfInitialPage: page,
+    }
+    void restoreTab(targetPaneHasOnlyHomeTab() ? updateActiveInTargetPane(fields) : openInTargetPane(fields))
   }
 
   // Listen for C# push events
@@ -218,6 +237,7 @@ export const useLocalFileStore = defineStore('localFile', () => {
         })
       }
     }
+    if (msg.event === 'hostOpenPdf') openPdfAtPage(msg.filePath as string, (msg.page as number | null) ?? undefined)
     if (msg.event === 'localFileError') {
       // Conversion failed while a Word file was being opened via "Open With".
       // If the active tab is still showing the converting placeholder, reset it to home.
@@ -243,12 +263,15 @@ export const useLocalFileStore = defineStore('localFile', () => {
       )
     }
     if (msg.event === 'hbPdfCancelled') {
+      // The tab moved on to another book (or away): this late answer is not about what it shows now.
+      if (tabStore.tabs.find((x) => x.id === msg.tabId)?.localFileHbBookId !== msg.bookId) return
       cancelHbDownload(
         msg.tabId as string,
         !!(msg.notFound as boolean),
         !!(msg.noInternet as boolean),
         !!(msg.cancelled as boolean),
         msg.error as string | undefined,
+        !!(msg.stalled as boolean),
       )
     }
   })
@@ -268,6 +291,13 @@ export const useLocalFileStore = defineStore('localFile', () => {
       }
     },
   )
+
+  /** Another document takes this tab over: the download or conversion it waited for no longer reports to it, nor does its failure. */
+  function releaseTabFile(tabId: string) {
+    _converting.delete(tabId)
+    stopHbProgressPoll(tabId)
+    clearDownloadFailure(tabId)
+  }
 
   /** Navigate the active tab to /pdf-view immediately, showing the converting placeholder. */
   function startLocalFileConversion(fileName: string, filePath: string, openInNewTab = false) {
@@ -462,14 +492,15 @@ export const useLocalFileStore = defineStore('localFile', () => {
     noInternet = false,
     cancelled = false,
     error?: string,
+    stalled = false,
   ) {
     stopHbProgressPoll(tabId)
     _converting.delete(tabId)
-    // The user pressed ביטול (or the hang check aborted it, and already said so). Either already set the tab,
-    // so the abort's own event must not change it again.
+    // The user pressed ביטול, which already set the tab: the abort's own event must not change it again.
     if (cancelled) return
     failHbDownload(tabId,
       noInternet ? t('stores.noInternet')
+        : stalled ? t('stores.downloadStalled')
         : notFound ? t('stores.bookNotDownloadable')
           : error ? t('stores.downloadFailedWith', { error }) : t('stores.downloadFailed'))
   }
@@ -610,7 +641,9 @@ export const useLocalFileStore = defineStore('localFile', () => {
       return
     }
     _converting.delete(tabId)
-    tabStore.stampPlaceholderFile(tabId, { localFilePath: path, localFileConverting: false, localFileLoadingType: undefined, localFileDownloadProgress: undefined })
+    // Named after the scan, the tractate: the book may be Rashi or Tosafot on it.
+    const title = path.slice(path.lastIndexOf('\\') + 1).replace(/\.pdf$/i, '')
+    tabStore.stampPlaceholderFile(tabId, { title, localFileName: title, localFilePath: path, localFileConverting: false, localFileLoadingType: undefined, localFileDownloadProgress: undefined })
     void restoreTab(tabId, true)
   }
 
@@ -665,7 +698,9 @@ export const useLocalFileStore = defineStore('localFile', () => {
       if (!res) {
         stopHbProgressPoll(tabId)
         _converting.delete(tabId)
-        if (keepTabOpenOnFailure) {
+        if (tabStore.keepsTabForLater(tabId)) {
+          tabStore.updateTabWithoutHistory(tabId, { localFileConverting: false, localFileLoadingType: undefined })
+        } else if (keepTabOpenOnFailure) {
           tabStore.updateTab(tabId, { route: '/', title: t('stores.tabTitle.home'), localFileConverting: false, localFileLoadingType: undefined })
         } else {
           tabStore.closeTab(tabId)
@@ -691,7 +726,9 @@ export const useLocalFileStore = defineStore('localFile', () => {
         tabStore.updateTab(tabId, { route: '/fast-doc-view' })
       } else {
         const filePath = tab.localFilePath
-        const res = await openLocalFile(filePath)
+        if (_serving.get(tabId) === filePath) return
+        _serving.set(tabId, filePath)
+        const res = await openLocalFile(filePath).finally(() => { if (_serving.get(tabId) === filePath) _serving.delete(tabId) })
         // A second quick pick can retarget this tab during the await — a late
         // result for the OLD file must not overwrite the new document's URL.
         const liveTab = tabStore.tabs.find((t) => t.id === tabId)
@@ -707,6 +744,23 @@ export const useLocalFileStore = defineStore('localFile', () => {
         }
       }
     }
+  }
+
+  /**
+   * A library book that is a file of the user's (BookInfo.sourceFilePath) opens in the file's own viewer. A type the
+   * app has no viewer for (EPUB, Markdown, .text, .wbk, .xhtml) goes to FastDocView: its page says so, and its toolbar offers the default program.
+   */
+  function showBookFile(tabId: string, filePath: string, title: string) {
+    const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase()
+    const route = ext === '.pdf' ? '/pdf-view' : ext === '.htm' || ext === '.html' ? '/html-view' : '/fast-doc-view'
+    // Nothing of a document the tab showed before the book stays on it (the catalog's own patch leaves its file fields).
+    releaseTabFile(tabId)
+    tabStore.turnBookIntoFile(tabId, {
+      ...NO_FILE, isOtzariaAddin: false,
+      pdfInitialOutlineTarget: undefined, pdfInitialPage: undefined, pdfInitialSearch: undefined, fastDocViewInitialHit: undefined,
+      route, title, localFilePath: filePath, localFileName: filePath.substring(filePath.search(/[^\\/]*$/)),
+    })
+    void restoreTab(tabId, true)
   }
 
   /**
@@ -769,13 +823,16 @@ export const useLocalFileStore = defineStore('localFile', () => {
 
     if (localFilePath) {
       const ext = localFilePath.substring(localFilePath.lastIndexOf('.')).toLowerCase()
-      if (opensInFastDocView(localFilePath)) {
-        placeTab({ route: '/fast-doc-view', title, localFileName: entry.localFileName ?? title, localFilePath })
+      // Resume where the reader stopped, as a book's row does.
+      const openFilePlace = tabStore.locationPatch(entry.id)?.openFilePlace
+      // A type with no viewer was left on FastDocView's page, which says so (showBookFile).
+      if (route === '/fast-doc-view' || opensInFastDocView(localFilePath)) {
+        placeTab({ route: '/fast-doc-view', title, localFileName: entry.localFileName ?? title, localFilePath, openFilePlace })
         return
       }
       const isHtmlLike = ext === '.htm' || ext === '.html'
       const fileRoute: import('@/stores/tabStore').TabRoute = isHtmlLike ? '/html-view' : '/pdf-view'
-      const tabId = placeTab({ route: fileRoute, title, localFileName: entry.localFileName ?? title, localFilePath, localFileVirtualUrl: undefined, localFileConverting: false })
+      const tabId = placeTab({ route: fileRoute, title, localFileName: entry.localFileName ?? title, localFilePath, openFilePlace, localFileVirtualUrl: undefined, localFileConverting: false })
       const res = await openLocalFile(localFilePath)
       // Supersede guard + no history frame — same reasons as in restoreTab: a late
       // result must not overwrite a newer pick's document, and this patch completes
@@ -813,8 +870,10 @@ export const useLocalFileStore = defineStore('localFile', () => {
     startHbDownload,
     finishHbDownload,
     cancelHbDownload,
+    releaseTabFile,
     openHbBook,
     restoreTab,
+    showBookFile,
     openFromHistory,
   }
 })

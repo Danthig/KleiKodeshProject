@@ -2,7 +2,7 @@ import type { Ref } from 'vue'
 import { onBeforeUnmount } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import type { EventBus, PDFLinkService, PDFViewer } from 'pdfjs-dist/web/pdf_viewer.mjs'
+import type { EventBus, PDFViewer } from 'pdfjs-dist/web/pdf_viewer.mjs'
 import { serviceCall } from '@/webview-host/serviceClient'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { logged } from '@/utils/errorLog'
@@ -36,6 +36,17 @@ export interface StoredView {
   cursorTool: number | null
 }
 
+/** A place in a document: the point (PDF units) at the view's top left corner, and the zoom. No `top`: the page's top. The turn and modes: left out = as they are. */
+export interface PdfPlace {
+  pageNumber: number
+  scaleValue: string
+  left?: number
+  top?: number
+  rotation?: number
+  scrollMode?: number
+  spreadMode?: number
+}
+
 /** PDF.js's CursorTool numbers (web/ui_utils.js); ZOOM is not a tool here. */
 export const CursorTool = { SELECT: 0, HAND: 1 } as const
 const isValidCursorTool = (t: unknown) => t === CursorTool.SELECT || t === CursorTool.HAND
@@ -63,11 +74,43 @@ export class ServiceViewHistory {
   }
 }
 
+const DEFAULT_VIEW = {
+  page: null,
+  zoom: 'auto',
+  scrollLeft: '0',
+  scrollTop: '0',
+  rotation: null,
+  sidebarView: SidebarView.UNKNOWN,
+  sidePanelMode: null,
+  scrollMode: -1,
+  spreadMode: -1,
+  cursorTool: null,
+}
+
+/**
+ * The view of each file opened in this session, by its address and fingerprint (a few numbers each), so coming back to
+ * its tab has the place at once. The address is the host's token for the open file: a file closed and opened again gets
+ * a new one, and its place is read from the service again (the Word add-in may have moved it).
+ */
+const openViews = new Map<string, ServiceViewHistory>()
+function viewHistoryOf(fingerprint: string, address: string | null): ServiceViewHistory {
+  if (!address) return new ServiceViewHistory(fingerprint)
+  // Without the reload mark a save adds (?kk-saved=).
+  const key = `${address.split('?')[0]}|${fingerprint}`
+  const open = openViews.get(key)
+  if (open) return open
+  const view = new ServiceViewHistory(fingerprint)
+  openViews.set(key, view)
+  // Not read (the service was not up yet): the next open asks again.
+  void view.getMultiple({}).catch(() => openViews.delete(key))
+  return view
+}
+
 const isValidRotation = (a: unknown) => Number.isInteger(a) && (a as number) % 90 === 0
 const isValidScrollMode = (m: number) => Number.isInteger(m) && m >= 0 && m <= 3
 const isValidSpreadMode = (m: number) => Number.isInteger(m) && m >= 0 && m <= 2
 
-export function usePdfViewHistory(container: Ref<HTMLElement | null>, eventBus: EventBus, linkService: PDFLinkService) {
+export function usePdfViewHistory(container: Ref<HTMLElement | null>, eventBus: EventBus) {
   let store: ServiceViewHistory | null = null
   /** As app.js isInitialViewSet: nothing is saved until the stored view was applied. */
   let initialViewSet = false
@@ -122,46 +165,34 @@ export function usePdfViewHistory(container: Ref<HTMLElement | null>, eventBus: 
     if (canSave() && isValidCursorTool(tool)) write({ cursorTool: tool })
   }
 
-  /** A new document: its stored view (app.js getMultiple), read while its pages are set up. */
-  function begin(doc: PDFDocumentProxy): Promise<StoredView | null> {
+  /** A new document: its stored view (app.js getMultiple), read before its pages are set up. */
+  function begin(doc: PDFDocumentProxy, address: string | null): Promise<StoredView | null> {
     flush()
     initialViewSet = false
     scrolling = false
-    store = new ServiceViewHistory(doc.fingerprints[0] as string)
-    return store.getMultiple({
-      page: null,
-      zoom: 'auto',
-      scrollLeft: '0',
-      scrollTop: '0',
-      rotation: null,
-      sidebarView: SidebarView.UNKNOWN,
-      sidePanelMode: null,
-      scrollMode: -1,
-      spreadMode: -1,
-      cursorTool: null,
-    }).then((v) => v as unknown as StoredView, () => null)
+    store = viewHistoryOf(doc.fingerprints[0] as string, address)
+    return store.getMultiple(DEFAULT_VIEW).then((v) => v as unknown as StoredView, () => null)
   }
 
   /**
-   * app.js setInitialView: modes, rotation, then the place and zoom through the link service's
-   * hash (`page=..&zoom=..,left,top`). That path is not a document destination, so the saved
-   * zoom applies even with ignoreDestinationZoom. `placeElsewhere` (an outline target): the
-   * zoom is restored but the place is left to that jump.
+   * app.js setInitialView: modes, rotation, then the place and zoom through `setPlace` (app.js: the link service's
+   * hash, which cuts the place to whole points). `placeElsewhere` (an outline target): the zoom is restored but the
+   * place is left to that jump.
    */
-  function applyInitialView(viewer: PDFViewer, stored: StoredView | null, defaultScale: string, placeElsewhere = false) {
+  function applyInitialView(viewer: PDFViewer, stored: StoredView | null, defaultScale: string, setPlace: (place: PdfPlace) => void, placeElsewhere = false) {
     if (stored?.page) {
       const scroll = stored.scrollMode | 0
       const spread = stored.spreadMode | 0
-      if (isValidScrollMode(scroll)) viewer.scrollMode = scroll
-      if (isValidSpreadMode(spread)) viewer.spreadMode = spread
       const rotation = parseInt(String(stored.rotation), 10)
-      if (isValidRotation(rotation)) viewer.pagesRotation = rotation
-      if (placeElsewhere) {
-        const zoom = parseFloat(String(stored.zoom))
-        viewer.currentScaleValue = zoom ? String(zoom / 100) : String(stored.zoom)
-      } else {
-        linkService.setHash(`page=${stored.page}&zoom=${stored.zoom},${stored.scrollLeft},${stored.scrollTop}`)
+      const modes = {
+        scrollMode: isValidScrollMode(scroll) ? scroll : undefined,
+        spreadMode: isValidSpreadMode(spread) ? spread : undefined,
+        rotation: isValidRotation(rotation) ? rotation : undefined,
       }
+      const zoom = parseFloat(String(stored.zoom))
+      const scaleValue = zoom ? String(zoom / 100) : String(stored.zoom)
+      if (placeElsewhere) setPlace({ pageNumber: 1, scaleValue, ...modes })
+      else setPlace({ ...modes, pageNumber: stored.page, scaleValue, left: Number(stored.scrollLeft) || 0, top: Number(stored.scrollTop) || 0 })
       const mode = stored.sidePanelMode ?? (stored.sidebarView === SidebarView.THUMBS ? 'thumbnails' : stored.sidebarView === SidebarView.OUTLINE ? 'outline' : null)
       if (stored.sidebarView !== SidebarView.UNKNOWN || mode) applySidePanel?.(stored.sidebarView !== SidebarView.NONE, mode)
       if (stored.cursorTool != null && isValidCursorTool(stored.cursorTool | 0)) applyCursorTool?.(stored.cursorTool | 0)

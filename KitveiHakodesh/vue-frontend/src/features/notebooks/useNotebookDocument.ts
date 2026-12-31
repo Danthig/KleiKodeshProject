@@ -24,19 +24,23 @@
  * holds the file without sharing is tried again every few seconds; undo goes on across saves.
  */
 import { computed, ref, shallowReactive, shallowRef, type Ref } from 'vue'
+import type { PagedEditReach } from '@fast-doc-view-paged'
 import { useDebounceFn } from '@vueuse/core'
-import { acquireSharedOpen, type SharedOpenHandle } from '@/features/fast-doc-view/fastDocViewSharedOpens'
-import { FastDocViewEditSkipped, FastDocViewPlaceOutsideParagraph } from '@/features/fast-doc-view/fastDocViewEditing'
-import { replacedBy, textChangeOf, type FastDocViewReplacedRange } from '@/features/fast-doc-view/fastDocViewTextChange'
+import { acquireSharedOpen, type FastDocViewCellsMoved, type SharedOpenHandle } from '@/features/fast-doc-view/fastDocViewSharedOpens'
+import { movedPairs, reachOf } from '@/features/fast-doc-view/fastDocViewEditReach'
+import { FastDocViewEditSkipped, FastDocViewPlaceOutsideParagraph, FastDocViewTextChanged, FastDocViewDrawnEditTakenBack, type FastDocViewBeforeEdit } from '@/features/fast-doc-view/fastDocViewEditing'
+import { madeAs, replacedBy, stepChangeOf, textChangeOf, thingPutBy, type FastDocViewReplacedRange, type FastDocViewTextChanges } from '@/features/fast-doc-view/fastDocViewTextChange'
 import { EDIT_TRAIL_ON, editTiming, editTrail } from '@/features/fast-doc-view/editTrail'
+import { useBookViewStore } from '@/stores/bookViewStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { typedServiceError } from '@/webview-host/serviceClient'
 import { deleteNotebookFile } from '@/webview-host/bridge'
 import { fastDocViewApi, isFastDocViewSourceChangedError, type FastDocViewSummary } from '@/webview-host/fastDocViewApi'
 import {
   FAST_DOC_VIEW_CHANGED_OUTSIDE, FAST_DOC_VIEW_FILE_BUSY, FAST_DOC_VIEW_PLACE_OUTSIDE_PARAGRAPH,
-  fastDocViewEdit, fastDocViewEditHistory, NO_EDIT_HISTORY, type FastDocViewEditHistory, fastDocViewFind, fastDocViewFindPlaces, fastDocViewFindPlain, fastDocViewFindTexts, fastDocViewNoteProperties, fastDocViewParagraphLooks, fastDocViewQuickStyles, fastDocViewNoteText, fastDocViewParagraphText, fastDocViewSaveEditsAsCopy, fastDocViewSelectionHtml, fastDocViewSelectionText, fastDocViewSaveEdits, notebookFile,
-  type FastDocViewEditAction, type FastDocViewEditResult, type FastDocViewFindOptions, type FastDocViewPlainFind, type FastDocViewNoteText, type FastDocViewSaveResult,
+  fastDocViewEdit, fastDocViewKeptVersions, type FastDocViewSelectionSides, fastDocViewEditHistory, NO_EDIT_HISTORY, type FastDocViewEditHistory, fastDocViewFind, fastDocViewFindPlaces, fastDocViewCellPlaces, fastDocViewFindPlain, fastDocViewFindTexts, fastDocViewNoteProperties, fastDocViewParagraphLooks, fastDocViewQuickStyles, fastDocViewNoteText, fastDocViewParagraphText, fastDocViewSaveEditsAsCopy, fastDocViewSelectionHtml, fastDocViewSelectionText, fastDocViewSaveEdits, notebookFile,
+  type FastDocViewBlocksChange, type FastDocViewEditAction, type FastDocViewEditResult, type FastDocViewFindOptions, type FastDocViewPlainFind, type FastDocViewPlainFindMore, type FastDocViewNoteText, type FastDocViewSaveResult,
+  fastDocViewHeaderFooterState, fastDocViewHeaderFooterText, NO_HEADERS_FOOTERS, NO_HEADER_FOOTER_TEXT, type FastDocViewHeaderFooterState, type FastDocViewHeaderFooterText,
   type FastDocViewNoteProperties, type FastDocViewParagraphLooks, type FastDocViewQuickStyle, DEFAULT_NOTE_PROPERTIES, NO_NOTE_TEXT,
 } from '@/webview-host/notebooksApi'
 
@@ -56,9 +60,8 @@ export interface NotebookLocation {
 }
 
 /** An edit the view drew itself: the paragraph's new text (typing); `origin` names the drawing view to the copy's holders. */
-export interface NotebookDrawnEdit { text?: string; origin?: unknown }
-/** The edit as it is in its turn: moved by the other views' edits made since it was queued; throws when its place is not known any more. */
-export type NotebookEditInTurn = (action: FastDocViewEditAction) => FastDocViewEditAction
+/** `takeBack`: the edit failed and the file is as it was: true when the view took back what it drew, so that its next edits are made (FastDocViewEditingSession.edit). */
+export interface NotebookDrawnEdit { text?: string; origin?: unknown; takeBack?: () => boolean }
 
 /** A typing edit not sent: an earlier one failed, so its offsets count text the file does not hold (the page redraws). */
 export class NotebookTypingSkipped extends FastDocViewEditSkipped {}
@@ -81,8 +84,10 @@ const isFileBusy = (error: unknown) => messageOf(error).includes(FAST_DOC_VIEW_F
 /** What a view tells its user about the shared notebook. */
 /** 'recovered': a file of the user's own opened with edits an earlier session did not save. */
 /** 'fileBusyNotSaved': a save the user asked for was refused, and none is tried again by itself (AutoSave off). */
+/** 'undoDroppedReopened': the file was opened again (another program saved it), the undo and redo steps there were are of the text it had. */
 /** 'rescuedEdits': unsaved edits of an earlier session, saved as a separate file (its path told): this file was changed outside since. */
-export type NotebookNotice = 'droppedEdits' | 'rescuedEdits' | 'fileBusy' | 'fileBusyNotSaved' | 'recovered' | 'undoDropped'
+/** 'keptVersion': other versions were kept beside the file (the newest's path told, and how many): a save cut short, or another program saving just then. */
+export type NotebookNotice = 'droppedEdits' | 'keptVersion' | 'rescuedEdits' | 'fileBusy' | 'fileBusyNotSaved' | 'recovered' | 'undoDropped' | 'undoDroppedReopened'
 const JOURNAL_TO_DISK_AFTER_MS = 1000
 /** Typing that never pauses is forced to the disk all the same. */
 const JOURNAL_TO_DISK_AT_MOST_MS = 5000
@@ -94,12 +99,17 @@ interface NotebookView {
   beforeRedraw: () => void
   /** Everything typed sent, also what waits its turn in the view's editor. */
   flush: () => Promise<void>
+  /** Inputs wait in the view's editor (FastDocViewEditorHooks.isBusy). */
+  isBusy?: () => boolean
+  /** Those that no edit has yet, as the editor told of them (inputsWait). */
+  hasInputsWaiting: boolean
   onSaveError: (error: unknown) => void
   /** Word saved the file while edits are held: true keeps this version (saved over the file), false takes the file's. */
   keepMineOverChangedFile: () => boolean
-  /** The user's version could not go over the file: saved beside it as `path` (or that failed too), then dropped here. */
-  keptAsCopy: (kept: { path: string; textOnly: boolean } | { error: unknown }) => void
-  notify: (notice: NotebookNotice, path?: string) => void
+  /** The user's version could not go over the file: saved beside it as `path`, then dropped here. */
+  keptAsCopy: (kept: { path: string; textOnly: boolean; editedTextOnly: boolean; nothingToKeep: boolean }) => void
+  /** `onEnd`: the notice is over, told to the user or not (its window closed before). */
+  notify: (notice: NotebookNotice, path?: string, count?: number, onEnd?: (isTold: boolean) => void) => void
   /** The notebook was deleted (from any window): the view leaves it. */
   deleted: () => void
   /** Edits this view drew that the file does not hold yet: its blocks are ahead of the file by these. */
@@ -108,8 +118,12 @@ interface NotebookView {
   stale: boolean
   /** A drawn edit of this view failed: its next ones are skipped until it is drawn from the file again. */
   failed: boolean
+  /** The edits were given up while this view was closing: what it still sends is dropped with them, also when another view has the file open by then. */
+  discarded: boolean
   /** A view that draws no blocks here (FastDocViewPage) counts an edit's shape itself: its block count and the edit's last block. */
   shapeOf?: (action: FastDocViewEditAction) => { before: number; last: number }
+  /** The blocks [first, end) it shows: those an edit changes come back drawn with its reply. */
+  shownRange?: () => readonly [number, number] | null
   /** A view drawing no blocks here: told when it is to be drawn from the file again (it fetches what it shows). */
   redrawn?: () => void
 }
@@ -117,6 +131,12 @@ interface NotebookView {
 
 /** Files whose unsaved edits were saved as a separate file (its path), not told yet: kept when the file's views go away. */
 const rescuedPaths = new Map<string, string>()
+/** Files whose unsaved edits could not be made again and were dropped, not told yet: told to the next view when none was left. */
+const droppedEditsPaths = new Set<string>()
+/** Files other versions were kept beside (their paths, newest first), not told yet. */
+const keptVersionPaths = new Map<string, string[]>()
+/** Those of them on the screen, or waiting for it: told only once the notice was closed or had its time. */
+const tellingKept = new Set<string>()
 
 let nextKey = 0
 const block = (kind: string, html: string): NotebookBlock => ({ kind, html, key: nextKey++ })
@@ -143,8 +163,11 @@ export function heldFile(where: NotebookLocation) {
   const held = () => sharedNotebooks.get(keyOf(where))
   return {
     hasUnsavedChanges: () => held()?.hasUnsaved() ?? false,
-    save: () => held()?.saveHeld() ?? Promise.resolve(true),
+    pendingSave: () => held()?.afterPendingSave() ?? null,
+    savesByItself: () => held()?.savesByItself() ?? false,
+    save: async () => await held()?.saveHeld() !== false,
     discard: () => held()?.discard() ?? Promise.resolve(),
+    revert: () => held()?.takeBack() ?? Promise.resolve(),
   }
 }
 
@@ -167,15 +190,30 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /** The user is asked about edits an earlier session did not save: nothing is written by itself until the answer. */
   let askingRecovered = false
   const savesByItself = () => !location.filePath || (settings.fastDocViewAutoSave && !askingRecovered)
-  /** Typing a view drew and has not sent yet (the editor holds it up to half a second): unsaved already. */
-  const typedAhead = ref(false)
-  const hasUnsaved = () => hasUnsavedEdits.value || typedAhead.value
+  /** Typing a view drew, counted, and how much of it is known to be in the edit queue (the editor holds it up to half a second, or as long as a save runs): the rest is unsaved already. */
+  const typed = ref(0), typedSent = ref(0)
+  const sentUpTo = (count: number) => { typedSent.value = Math.max(typedSent.value, count) }
+  /** Edits given and not answered yet (an Enter, a paste, bold): in no file, so unsaved, from the moment they are made. */
+  const editsWaiting = ref(0)
+  /** The replaces among them: they have no limit of time. */
+  let replacesWaiting = 0
+  const isReplace = (action: FastDocViewEditAction) => action.action === 'replacePlain' || action.action === 'replaceEach'
+  /** Views in whose editor inputs wait (a key pressed before its caret landed): in no file either. */
+  const viewsWaiting = ref(0)
+  function inputsWait(view: NotebookView, areWaiting: boolean): void {
+    if (view.hasInputsWaiting === areWaiting || (areWaiting && (!location.filePath || !views.has(view)))) return
+    view.hasInputsWaiting = areWaiting
+    viewsWaiting.value += areWaiting ? 1 : -1
+  }
+  const hasUnsaved = () => hasUnsavedEdits.value || editsWaiting.value > 0 || viewsWaiting.value > 0 || typed.value > typedSent.value
+  /** Drawn edits that failed: what they drew is gone, and the user was told. */
+  let editsLost = 0
   /** The view that closed last: it speaks for edits held with no view. */
   let lastView: NotebookView | undefined
   /** Saved under another name: this file keeps what it had, the edits are dropped once its last view leaves. */
   let savedElsewhere = false
-  /** The edits were given up: what a closing view still sends is dropped with them. */
-  let discarded = false
+  /** A notebook no view shows whose edits are neither in its file nor safe in the journal: held and saved again until they are; the app's close asks about it. */
+  const isHeldUnsaved = ref(false)
   /** The file was deleted: an edit still queued never makes it again. */
   let deleted = false
   /** Paragraph texts by block number as the file holds them - or, for paragraphs a view drew ahead, as they will be. */
@@ -200,6 +238,8 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     views.add(view)
     return enqueue(async () => {
       if (!views.has(view)) return
+      endHold()
+      view.discarded = false
       savedElsewhere = false               // shown again before its edits were dropped: they are this file's
       if (!located) {
         isLoading.value = true
@@ -215,14 +255,19 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
             }
             return
           }
+          await tellKeptBeside(file.path)
+        } catch (error) {
+          located = false              // nothing is open: a view waiting its turn opens it itself, or is told why not (VS Code: textFileEditorModelManager.ts doResolve disposes the model)
+          if (path) await tellKeptBeside(path)      // the file is gone or not to be opened: its kept version is all the more needed
+          throw error
         } finally {
           isLoading.value = false
         }
       }
       if (summary.value) {
         tellRescued(view)
-        const { value } = await onOpenCopy((id) => fastDocViewEdit(id, { action: 'flush' }))     // the service may have restarted meanwhile
-        await reloadBlocks(value.blockCount, [view])
+        await onOpenCopy(isThere)     // the service may have restarted meanwhile
+        await reloadBlocks([view])
         if (askingRecovered && views.size === 1) view.notify('recovered')      // left unanswered: asked again
       } else view.blocks.value = empty()
     })
@@ -236,11 +281,12 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
    */
   function detach(view: NotebookView): Promise<void> {
     views.delete(view)
+    inputsWait(view, false)      // (what waited was given at its flush, before it closed)
     lastView = view
     if (views.size > 0) return Promise.resolve()
     return enqueue(async () => {
       if (views.size > 0) return               // opened again meanwhile: it stays open
-      typedAhead.value = false
+      sentUpTo(typed.value)
       if (savedElsewhere) return drop()
       try {
         if (summary.value && savesByItself()) await saveNow()
@@ -250,13 +296,40 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       // a user's file with edits not written (AutoSave off, Word holds it, a failed save): held until saved or given up
       // after a background write under way (two flushes on the copy at once would only wait on each other in the service)
       if (location.filePath && hasUnsavedEdits.value) { await journalWritten(); await journalToDisk() }
-      else await letGo()
+      else await letGoOnceSafe()
     })
+  }
+
+  /**
+   * A notebook no view shows is let go once its edits are in the file, or in the journal on the disk, from which the next opening brings them back. In neither (its save and the journal
+   * failed): the copy in the service is the only one there is, so it is held, saved again every few seconds, and the app's close asks about it.
+   */
+  async function letGoOnceSafe(): Promise<void> {
+    await journalWritten()
+    const isSafe = await journalToDisk().then(() => true, (error) => {
+      if (isFastDocViewSourceChangedError(error)) return true      // the service has no copy any more (it was started again): the journal is all there is
+      console.error('[notebooks] the edits of a closed notebook are in no file yet: it is held', error)
+      return false
+    })
+    if (isSafe) return letGo()
+    if (!isHeldUnsaved.value) {
+      isHeldUnsaved.value = true
+      const key = keyOf(location)
+      useBookViewStore().registerDocumentGuard(`notebook\n${key}`, { key, title: location.title, hasUnsavedChanges: () => isHeldUnsaved.value, pendingSave: afterPendingSave, savesByItself, save: async () => await saveHeld() !== false, discard, revert: takeBack })
+    }
+    saveAgainLater()
+  }
+
+  function endHold(): void {
+    if (!isHeldUnsaved.value) return
+    isHeldUnsaved.value = false
+    useBookViewStore().releaseDocumentGuards(`notebook\n${keyOf(location)}`, false)
   }
 
   /** The document closed and forgotten (no view shows it). */
   async function letGo(): Promise<void> {
     await journalWritten()
+    endHold()
     if (summary.value) {
       const held = copy
       copy = null
@@ -268,34 +341,66 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     if (views.size === 0) forget()
   }
 
-  /** Saves now, told when it fails; true once the file holds every edit. A document no view shows is let go then. */
-  function saveHeld(): Promise<boolean> {
+  /**
+   * Saves now, told when it fails (false: edits are unsaved still). 'written': the file holds every edit; 'notWritten': none is left to save, another program's version stays in the file.
+   * A document no view shows is let go then, and the user, who asked for the save, told what became of it.
+   */
+  function saveHeld(ready?: Promise<unknown>): Promise<'written' | 'notWritten' | false> {
     askingRecovered = false
-    // typing not sent yet goes first
-    const sent = [...views].map((view) => view.flush().catch((error) => console.error('[notebooks] sending the typing before a save failed', error)))
-    return Promise.all(sent).then(() => enqueue(async () => {
+    return whilePending((ready ? ready.then(sendTyped) : sendTyped()).then(() => enqueue<'written' | 'notWritten' | false>(async () => {
+      let isWritten: boolean
       try {
-        await saveNow()
+        isWritten = await saveNow()
       } catch (error) {
         reportSaveError(error)
         return false
       }
       if (hasUnsavedEdits.value) return false
-      if (views.size === 0) await letGo()
-      return true
+      if (views.size === 0) {
+        tellOnce(lastView, true)
+        await letGo()
+      }
+      return isWritten ? 'written' : 'notWritten'
+    }), (error) => {
+      reportSaveError(error)          // letters are missing: nothing is written and called saved
+      return false as const
     }))
+  }
+
+  /** What the views typed and hold goes to the edit queue now; answers once it is there. Throws when a view could not send its own: it all stays unsent, so unsaved. */
+  async function sendTyped(): Promise<void> {
+    const count = typed.value
+    await Promise.all([...views].map(async (view) => view.flush()))
+    sentUpTo(count)
+  }
+  /** For a close: the save running now over, and what waits in the editors in the document too, so `hasUnsaved` is exact. Null: no save runs and nothing waits. */
+  function afterPendingSave(): Promise<void> | null {
+    if (!pendingSave && ![...views].some((view) => view.isBusy?.())) return null
+    const lost = editsLost
+    return Promise.resolve(pendingSave).then(sendTyped)
+      .catch((error) => console.error('[notebooks] sending the typing before a close failed', error))
+      .then(() => enqueue(async () => { if (editsLost !== lost) throw new Error('What was typed could not be put in the document.') }))
+  }
+
+  /** The last save asked for, until it is over, however it ends (the edit queue runs them one after the other): closing its tab waits for it before it asks. */
+  let pendingSave: Promise<void> | null = null
+  function whilePending<T>(saving: Promise<T>): Promise<T> {
+    const over = saving.then(() => {}, () => {}).finally(() => { if (pendingSave === over) pendingSave = null })
+    pendingSave = over
+    return saving
   }
 
   /** The unsaved edits given up, the file left as it is on the disk. */
   function discard(): Promise<void> {
+    for (const view of views) view.discarded = true      // now: a view that closes may be gone when its turn comes, what it sent still waiting
     return enqueue(drop)
   }
   async function drop(): Promise<void> {
     await journalWritten()
+    endHold()
     if (!summary.value) return
-    discarded = true
     hasUnsavedEdits.value = false
-    typedAhead.value = false
+    sentUpTo(typed.value)
     // the journal goes with the edits (this closes the service's copy too)
     try {
       await fastDocViewEdit(summary.value.documentId, { action: 'revert' })
@@ -303,7 +408,9 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       const held = copy
       copy = null
       summary.value = null
-      forget()
+      located = false              // a view that shows it meanwhile opens the file as it is on the disk
+      paragraphTexts.clear()
+      if (views.size === 0) forget()
       held?.retire()               // the service closed it: who else shows the file opens it again, as it is on the disk
       await held?.release().catch((error) => console.error('[notebooks] closing the document failed', error))
     }
@@ -318,10 +425,17 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /** A view drew typing it has not sent yet. `composing`: an IME holds it until it ends. */
   function noteTyped(composing: boolean): void {
     if (!location.filePath) return
-    typedAhead.value = true
-    if (!composing) scheduleTypedSent()
+    typed.value++
+    if (composing) return
+    typedWhole = typed.value
+    scheduleTypedSent()
   }
-  const scheduleTypedSent = useDebounceFn(() => enqueue(async () => { typedAhead.value = false }), TYPING_SENT_AFTER_MS)
+  /** `typed` up to here is no IME's any more: the editor may send it. */
+  let typedWhole = 0
+  const scheduleTypedSent = useDebounceFn(() => {
+    if (pendingSave || editsWaiting.value > 0) { scheduleTypedSent(); return }      // the editor holds what comes after them until they are over
+    sentUpTo(typedWhole)
+  }, TYPING_SENT_AFTER_MS)
 
   /** The unsaved edits given up with the file still shown: it is opened again as it is on the disk. */
   function revertToFile(): Promise<void> {
@@ -330,18 +444,33 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       if (!summary.value || !path) return
       await fastDocViewEdit(summary.value.documentId, { action: 'revert' })
       hasUnsavedEdits.value = false
+      fileStamp = null      // the same file, not the text it was
       await openFile(path)
     })
   }
 
-  /** Save As: the document as it is now written to `targetPath`; this file keeps what it had when this was its only view. */
+  /** The unsaved edits given up, its tab staying: what is shown is the file again. */
+  async function takeBack(): Promise<void> {
+    if (views.size === 0) return discard()
+    // what waits in the editors goes with them, or it would come to the file opened again
+    const count = typed.value
+    await sendTyped().catch((error) => console.error('[notebooks] sending the typing before it is taken back failed', error))
+    await revertToFile()
+    sentUpTo(count)
+  }
+
+  /**
+   * Save As: the document as it is now written to `targetPath`, which goes on with its undo when it is opened for editing; this file keeps
+   * what it had when this was its only view.
+   */
   function saveAs(targetPath: string): Promise<void> {
     for (const view of views) view.beforeRedraw()
-    return enqueue(async () => {
+    return whilePending(enqueue(async () => {
       if (!summary.value) throw new Error('The file is not open.')
-      await onOpenCopy((id) => fastDocViewSaveEditsAsCopy(id, targetPath))
+      const { value: saved } = await onOpenCopy((id) => fastDocViewSaveEditsAsCopy(id, { targetPath }))
+      if (saved.undoDropped) firstView()?.notify('undoDropped')
       savedElsewhere = views.size <= 1
-    })
+    }))
   }
 
   /** The page goes away (reload, the app closing): saved, or its edits forced to the journal the next open brings back. */
@@ -352,13 +481,62 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /** The first view, which speaks for the notebook (asks, tells). */
   const firstView = () => (views.values().next().value as NotebookView | undefined) ?? (location.filePath ? lastView : undefined)
 
-  /** Told again to a view that comes after, until a user answers. */
+  /** Told again to a view that comes after, until a user answers; dropped edits once, to a view still there (their journal is gone: never told again). */
   function tellRescued(view: NotebookView | undefined): void {
+    tellOnce(view)
     const rescued = path ? rescuedPaths.get(path) : undefined
     if (rescued) view?.notify('rescuedEdits', rescued)
   }
+  /** The part of it told once: dropped edits, versions kept beside the file. `isClosedToo`: to the view that closed last too (its notices show in the app's window). */
+  function tellOnce(view: NotebookView | undefined, isClosedToo = false): void {
+    const filePath = path
+    if (!filePath || !view || !(views.has(view) || isClosedToo)) return
+    if (droppedEditsPaths.delete(filePath)) view.notify('droppedEdits', undefined, undefined, (isTold) => { if (!isTold) droppedEditsPaths.add(filePath) })
+    const kept = keptVersionPaths.get(filePath)
+    if (!kept || tellingKept.has(filePath)) return
+    tellingKept.add(filePath)
+    view.notify('keptVersion', kept[0], kept.length, (isTold) => {
+      tellingKept.delete(filePath)
+      if (!isTold) return      // told to the next view
+      const later = keptVersionPaths.get(filePath)!.filter((one) => !kept.includes(one))
+      if (later.length) keptVersionPaths.set(filePath, later)      // kept by a save meanwhile: told after the next one
+      else keptVersionPaths.delete(filePath)
+      fastDocViewKeptVersions(filePath, kept).catch((error) => console.error('[notebooks] the kept versions will be told again', error))
+    })
+  }
+
+  /** No file opened, so no "start" tells of them. */
+  async function tellKeptBeside(filePath: string): Promise<void> {
+    const kept = await fastDocViewKeptVersions(filePath).catch(() => [])
+    if (!kept.length) return
+    keptVersionPaths.set(filePath, kept)
+    tellOnce(firstView())
+  }
+
+  /**
+   * Counts the file's opens after its first: what a view chose before one is not known to be the same text after it. Counted once the views were told to
+   * draw the new file (or the open failed): all that is chosen until then is chosen in the drawing of the old one.
+   */
+  let opens = 0
+  /** Of those, the ones that may have opened another text: not the same file with as many blocks (the service was started again, the journal brought the edits back). */
+  let otherTexts = 0
+  /** The file the copy reads (FastDocViewSummary.fileStamp). */
+  let fileStamp: string | null = null
+
+  /** The copy has something to undo or redo. */
+  let hasSteps = false
 
   async function openFile(filePath: string): Promise<{ recovered: boolean }> {
+    const was = copy && { stamp: fileStamp, count: copy.summary.blockCount, hasEdits: hasUnsavedEdits.value }
+    fileStamp = null      // (an open that fails leaves none)
+    try { return await openCopyOf(filePath) } finally {
+      if (was) {
+        opens++
+        if (!was.stamp || was.stamp !== fileStamp || was.count !== copy?.summary.blockCount || was.hasEdits !== hasUnsavedEdits.value) otherTexts++
+      }
+    }
+  }
+  async function openCopyOf(filePath: string, isRetry = false): Promise<{ recovered: boolean }> {
     const previous = copy
     // a stale copy (changed on disk, service restarted): the open below must not attach to it
     previous?.retire()
@@ -368,20 +546,34 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     opened.tellsChanges(settled)
     void previous?.release().catch((error) => console.error('[notebooks] closing the stale copy failed', error))
     summary.value = opened.summary
-    const started = await startEditing()
-    if (started.droppedEdits) firstView()?.notify('droppedEdits')
-    if (started.rescuedPath) rescuedPaths.set(filePath, started.rescuedPath)
-    tellRescued(firstView())
+    let started: FastDocViewEditResult
+    try {
+      started = await startEditing(filePath, true)
+    } catch (error) {
+      // the copy another view held is of the file before it was written over (a Save As onto it): opened again, once
+      if (isRetry || !isFastDocViewSourceChangedError(error)) throw error
+      return openCopyOf(filePath, true)
+    }
     hasUnsavedEdits.value = started.hasEdits
     if (started.hasEdits) scheduleSave()
-    await reloadBlocks(started.blockCount)
+    await reloadBlocks()
+    fileStamp = started.fileStamp ?? null
     return { recovered: started.recovered && started.hasEdits }
   }
 
-  /** The service's copy takes edits from here, its journal attached; edits the journal brought back are told to the views of the copy. */
-  async function startEditing(): Promise<FastDocViewEditResult> {
+  /**
+   * The service's copy takes edits from here, its journal attached, after an opening or a save alike; edits the journal brought back are told to the views
+   * of the copy, what is said of the file's other versions to the user.
+   */
+  async function startEditing(filePath: string, isOpening = false): Promise<FastDocViewEditResult> {
     const started = await fastDocViewEdit(summary.value!.documentId, { action: 'start' })
+    hasSteps = started.canUndo || started.canRedo
     if (copy && started.version !== copy.summary.version) copy.noteContentChanged({ kind: 'all', version: started.version, blockCount: started.blockCount })
+    if (started.droppedEdits) droppedEditsPaths.add(filePath)
+    if (started.keptVersionPaths?.length) keptVersionPaths.set(filePath, started.keptVersionPaths)
+    if (started.rescuedPath) rescuedPaths.set(filePath, started.rescuedPath)
+    if (isOpening || started.rescuedPath) tellRescued(firstView())      // an opening also tells those of an earlier one, not answered yet
+    else tellOnce(firstView())
     return started
   }
 
@@ -395,53 +587,57 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       return { value: await call(summary.value!.documentId), reopened: false }
     } catch (error) {
       if (isChangedOutside(error)) await resolveChangedOutside()
-      else if (isFastDocViewSourceChangedError(error) && path) await openFile(path)
-      else throw error
+      else if (isFastDocViewSourceChangedError(error) && path) {
+        // VS Code keeps the undo: the new text goes in as an edit (modelService.ts updateModel). Here the steps are of the old file's bytes
+        const hadSteps = hasSteps
+        await openFile(path)
+        if (hadSteps && !hasSteps) firstView()?.notify('undoDroppedReopened')
+      } else throw error
       return { value: await call(summary.value!.documentId), reopened: true }
     }
   }
 
   /**
    * Word saved the file while this copy holds unsaved edits: the user keeps this version (written over the file) or
-   * takes the file's (the edits dropped, the file opened again). Either way every view is drawn whole.
+   * takes the file's (the edits dropped, the file opened again). Either way every view is drawn whole. With no view there is nobody to ask, so neither
+   * version is written over: this one is put beside the file, as a save cut short is, and the next view told. A version meant to stay is dropped only once
+   * it stands beside the file: when it cannot be written the error goes to the caller, and the edits stay held. Answers whether this version is in the file.
    */
-  async function resolveChangedOutside(): Promise<void> {
+  async function resolveChangedOutside(): Promise<boolean> {
     const id = summary.value!.documentId
-    const view = firstView()
-    if (view?.keepMineOverChangedFile() ?? true) {
+    const view = views.size > 0 ? firstView() : undefined
+    if (!view) {
+      const kept = await fastDocViewSaveEditsAsCopy(id, { asKept: true })
+      if (kept.nothingToKeep) droppedEditsPaths.add(path!)      // no text to put beside (whole paragraphs were deleted)
+    } else if (view.keepMineOverChangedFile()) {
       // a FileBusy error goes to the caller: the save is tried again (saveNow)
       const saved = await fastDocViewSaveEdits(id, true)
       if (saved.summary) {
         adoptSaved(saved)
-        await startEditing()
-        await reloadBlocks(await blockCount())
-        return
+        await onOpenCopy(() => startEditing(path!))
+        await reloadBlocks()
+        return true
       }
       if (!saved.cannotOverwrite) return resolveChangedOutside()     // Word saved again meanwhile: asked again
-      // the file's images, lists or styles changed too: this version cannot go over it. It is saved beside the file;
-      // whatever happens there, the file's version is taken below.
-      try {
-        view?.keptAsCopy(await fastDocViewSaveEditsAsCopy(id))
-      } catch (error) {
-        console.error('[notebooks] keeping this version as a copy failed', error)
-        view?.keptAsCopy({ error })
-      }
+      // the file's images, lists or styles changed too: this version cannot go over it. It is saved beside the file
+      const kept = await fastDocViewSaveEditsAsCopy(id)
+      view.keptAsCopy(kept)
     }
     await fastDocViewEdit(id, { action: 'revert' })
     hasUnsavedEdits.value = false
     await openFile(path!)
+    return false
   }
 
-  async function blockCount(): Promise<number> {
-    return (await fastDocViewEdit(summary.value!.documentId, { action: 'flush' })).blockCount
-  }
+  /** Asks the copy for something small it holds in memory: fails when it is gone or its file changed. Never the journal's disk: reading does not depend on it. */
+  const isThere = (documentId: string) => fastDocViewEditHistory(documentId)
 
   /**
    * `targets` drawn again from the file (the count changed, a recovery, undo), WINDOWED: each view resets to the file's
    * count and marks what it holds stale (redrawn -> FastDocView redrawFromFile); rows are read when shown. Nothing here
-   * reads the blocks. `_count`: the file's count (the views read it from the shared copy).
+   * reads the blocks (the views have the file's count from the shared copy).
    */
-  async function reloadBlocks(_count: number, targets: Iterable<NotebookView> = views): Promise<void> {
+  async function reloadBlocks(targets: Iterable<NotebookView> = views): Promise<void> {
     const all = [...targets]
     if (all.length === views.size) paragraphTexts.clear()
     for (const view of all) {
@@ -479,11 +675,17 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     // each view fetches the change itself (the copy tells it, windowed); its typing not sent goes first
     for (const view of caughtUp(targets)) view.beforeRedraw()
   }
-  /** `view` drew an Enter or a join itself (in its own blocks): `texts` are the paragraph texts it now knows, by block. */
-  function drawLocally(view: NotebookView, first: number, removed: number, texts: [number, string][]): void {
-    editTrail('drawn locally', () => ({ first, removed, texts }))
+  /**
+   * `view` drew an Enter, a join or a delete over paragraphs itself (in its own blocks): the `removed` blocks from `first` became `added`, and `texts` are the
+   * paragraph texts it now knows there, by block. The texts of the paragraphs beside them stay known, so the next key can join with one of them at once.
+   */
+  function drawLocally(view: NotebookView, first: number, removed: number, added: number, texts: [number, string][]): void {
+    editTrail('drawn locally', () => ({ first, removed, added, texts }))
+    const before = paragraphTexts.get(first - 1), after = paragraphTexts.get(first + removed)
     paragraphTexts.clear()
     if (othersAhead(view)) return      // (as in edit)
+    if (before !== undefined) paragraphTexts.set(first - 1, before)
+    if (after !== undefined) paragraphTexts.set(first + added, after)
     for (const [index, text] of texts) paragraphTexts.set(index, text)
   }
 
@@ -524,7 +726,7 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   function lastBlockOf(_view: NotebookView, action: FastDocViewEditAction): number {
     const count = copy?.summary.blockCount ?? 0
     switch (action.action) {
-      case 'text': case 'split': case 'insertTable': case 'splitCell': case 'note': case 'insertNote': case 'deleteNote': return action.block
+      case 'text': case 'split': case 'deleteBeside': case 'insertTable': case 'splitCell': case 'note': case 'insertNote': return action.block
       case 'table': return action.command.startsWith('delete') ? Math.min(action.block + 1, count - 1) : action.block
       case 'replace': case 'format': case 'style': case 'createStyle': case 'paragraph': case 'sortParagraphs': case 'replaceMatches': case 'replaceEach': case 'replacePlain': return action.endBlock
       case 'join': return Math.max(action.block, Math.min(action.block + 1, count - 1))
@@ -532,53 +734,163 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     }
   }
 
-  /** The one change over paragraphs `action` made, for the other views' places; undefined: told as `textChange`, or not known (markup kept between, a table's cell). */
+  /** What `action` did to the text of its one block: as the file tells it (over cells each one's change, which the action does not say), else as the action does. */
+  function textChangesOf(action: FastDocViewEditAction, isInOneBlock: boolean, { textChanges, isOfCells }: FastDocViewEditResult): FastDocViewTextChanges | 'none' | undefined {
+    if (textChanges || isOfCells) return textChanges ?? undefined
+    const change = textChangeOf(action, isInOneBlock)
+    return change === undefined || change === 'none' ? change : [change]
+  }
+
+  /** The one change over paragraphs `action` made, for the other views' places; undefined: told as `textChanges`, or not known (markup kept between, a table's cell). */
   function replacedOf(action: FastDocViewEditAction, last: number, added: number, result: FastDocViewEditResult): FastDocViewReplacedRange | undefined {
-    if (textChangeOf(action) !== undefined || !('block' in action)) return undefined
-    if (action.action === 'join') return added === -1 && result.caretOffset !== undefined ? replacedBy(action, { block: last, offset: result.caretOffset }) : undefined
+    if (textChangesOf(action, last === ('block' in action && action.block) && added === 0, result) !== undefined || !('block' in action)) return undefined
+    if (action.action === 'join') return added === -1 && result.caretOffset !== undefined ? replacedBy(action, { block: last, offset: result.caretOffset, places: result.caretPlacesBefore ?? undefined }) : undefined
     const replaced = replacedBy(action)
     return replaced?.endBlock === last && action.block + replaced.lines.length - 1 === last + added ? replaced : undefined
   }
 
   /**
+   * Where an edit puts something in (nothing taken out): its paragraph, the text it had when the edit was made (undefined: not known) and, of an empty one,
+   * the known texts beside it, [block, text]; and the opening of the file it was made on.
+   */
+  interface PlaceOfEdit { block: number; text: string | undefined; beside: [number, string][]; opens: number; otherTexts: number }
+
+  /** The edits given whose turn has not come (`view`: whose), with the blocks other views changed the text of since, as the file numbers them now: [first, last] pairs. */
+  const waitingEdits = new Set<{ view: NotebookView; touched: number[] }>()
+  /** An edit of `madeIn` is in the file: it changed `change`'s blocks, their text too unless `isTextKept`. */
+  function noteTouched(madeIn: NotebookView, change: { first: number; oldLast: number; newLast: number; changedBlocks?: readonly number[] }, isTextKept: boolean): void {
+    const { first, oldLast, newLast } = change
+    for (const waited of waitingEdits) {
+      // (pair by pair: they are in the order they were changed in)
+      const before = waited.touched
+      waited.touched = before.flatMap((first, k) => k % 2 === 0 ? movedPairs([first, before[k + 1]!], change) : [])
+      if (waited.view === madeIn || isTextKept) continue
+      // (blocks only taken out: those on both sides have another beside them)
+      waited.touched.push(...oldLast === newLast && change.changedBlocks ? change.changedBlocks : newLast < first ? [first - 1, first] : [first, newLast])
+    }
+  }
+  /** `place` of an edit moved to `block`: what is known of the paragraphs whose text no other view changed (`touched`) is known still. */
+  function movedPlaceOf(place: PlaceOfEdit, block: number, touched: readonly number[]): PlaceOfEdit {
+    const isTouched = (index: number) => touched.some((first, k) => k % 2 === 0 && index >= first && index <= touched[k + 1]!)
+    return { ...place, block, text: isTouched(block) ? undefined : place.text,
+      beside: place.beside.map(([at, text]): [number, string] => [at + block - place.block, text]).filter(([at]) => !isTouched(at)) }
+  }
+
+  /** The place of `action`, an edit that puts something in at a place; null: another edit (one that takes text is refused by the editor, atTurn). A drawn one's text is in the cache already. */
+  function placeOf(view: NotebookView, action: FastDocViewEditAction, drawn?: NotebookDrawnEdit): PlaceOfEdit | null {
+    if (!(action.action === 'split' || action.action === 'insertTable' || action.action === 'insertNote' || (action.action === 'text' && action.length === 0))) return null
+    const { block } = action
+    let text = drawn ? drawn.text : knownText(view, block)
+    if (drawn && action.action === 'text' && text !== undefined) text = text.slice(0, action.offset) + text.slice(action.offset + action.text.length)
+    if (drawn && action.action === 'split') {
+      const first = paragraphTexts.get(block), second = paragraphTexts.get(block + 1)
+      text = first === undefined || second === undefined ? undefined : first + second
+    }
+    const last = drawn && action.action === 'split' ? block + 1 : block      // (drawn: the paragraph is two already)
+    const beside = text !== '' ? [] : ([[block - 1, block - 1], [block + 1, last + 1]] as const).flatMap(([at, here]): [number, string][] => {
+      const known = drawn ? paragraphTexts.get(here) : knownText(view, here)
+      return here < 0 || known === undefined ? [] : [[at, known]]
+    })
+    return { block, text, beside, opens, otherTexts }
+  }
+
+  /**
+   * The file was opened again since the edit was made (another program saved it): the edit goes in only where its paragraph reads as it did then, else its
+   * place would be in another text. VS Code opens a file changed on the disk again before a key can be typed on the old text, and moves the cursor by the
+   * difference (textFileEditorModelManager.ts onDidFilesChange, modelService.ts updateModel); here it is found out by the edit.
+   * Of an empty paragraph those beside it are compared too, as far as they are known. A text not known is no refusal where the same file was opened again.
+   */
+  async function checkPlace(id: string, place: PlaceOfEdit): Promise<void> {
+    const refused = () => new FastDocViewTextChanged('The paragraph the edit was made in is another one in the file opened again.')
+    if (place.text === undefined) {
+      if (place.otherTexts !== otherTexts) throw refused()
+      return
+    }
+    for (const [block, text] of [[place.block, place.text] as const, ...place.beside])
+      if (block >= (copy?.summary.blockCount ?? 0) || await fastDocViewParagraphText(id, block) !== text) throw refused()
+  }
+
+  function editAtTurn(atTurn: () => FastDocViewEditAction | null): FastDocViewEditAction {
+    const action = atTurn()
+    if (!action) throw new FastDocViewTextChanged('What the edit was for changed before its turn.')
+    return action
+  }
+
+  /**
    * Applies one edit made in `view` (making the notebook first when this is its first), then draws what changed.
    * `drawn`: `view` has drawn it already (typing: the paragraph's new text; an Enter or a join: after `drawLocally`).
+   * `atTurn`: asked when the edit's turn comes, after every edit queued before it (another view's too), for the edit to make then - null: none, it
+   * throws; asked again when the file was opened again meanwhile. Moved by what other views did since, or refused by throwing: the editor's (editHere).
+   * `beforeEdit`: done in the edit's turn before it, nothing queued after it made till both are over.
    */
-  function edit(view: NotebookView, action: FastDocViewEditAction, drawn?: NotebookDrawnEdit, madeBy?: unknown, inTurn?: NotebookEditInTurn): Promise<FastDocViewEditResult> {
-    if (drawn?.text !== undefined && action.action === 'text') {
-      // drawn while another view's drawing waits too: neither shows what the file will hold
-      if (othersAhead(view)) paragraphTexts.delete(action.block)
-      else paragraphTexts.set(action.block, drawn.text)
-    } else if (!drawn && action.action === 'text') paragraphTexts.delete(action.block)      // what is known lacks it: asked again, after it
+  function edit(view: NotebookView, action: FastDocViewEditAction, drawn?: NotebookDrawnEdit, madeBy?: unknown, atTurn?: () => FastDocViewEditAction | null, beforeEdit?: FastDocViewBeforeEdit): Promise<FastDocViewEditResult> {
+    const drawnText = action.action === 'text' ? drawn?.text : undefined
+    if (action.action === 'text' && drawnText !== undefined) paragraphTexts.set(action.block, drawnText)
+    let place = placeOf(view, action, drawn)
+    // drawn while another view's drawing waits too: neither shows what the file will hold. Not drawn: what is known lacks it: asked again, after it
+    if (action.action === 'deleteBeside' || (action.action === 'text' && (drawnText !== undefined ? othersAhead(view) : !drawn))) paragraphTexts.delete(action.block)
     // Counted now, not when the edit's turn comes: the view may draw later edits (an Enter, a join) before then.
-    const shape = view.shapeOf?.(action) ?? { before: countOf(view), last: lastBlockOf(view, action) }
+    let shape = view.shapeOf?.(action) ?? { before: countOf(view), last: lastBlockOf(view, action) }
     if (drawn) view.ahead++
     editsGiven++
     const queued = performance.now()
+    const waited = { view, touched: [] as number[] }
+    if (place) waitingEdits.add(waited)
+    editsWaiting.value++
+    if (isReplace(action)) replacesWaiting++
+    const asked = action
     return enqueue(async () => {
+      waitingEdits.delete(waited)
       if (!drawn) editTiming(`waited in the edit queue ${action.action}`, queued)
-      // the live test holds queued edits back here (test builds only), after the shape was counted, as a slow service would
+      // the live test holds queued edits back here, or makes one fail (test builds only), after the shape was counted, as a slow service would
       // (awaited only while held: an await of nothing would still add a turn production does not have)
-      const gate = import.meta.env.VITE_KH_TEST_HOOKS === '1' ? (globalThis as { __fdvEditGate?: Promise<void> }).__fdvEditGate : undefined
-      if (gate) await gate
+      const gate = import.meta.env.VITE_KH_TEST_HOOKS === '1' ? (globalThis as { __fdvEditGate?: Promise<void> | ((action: FastDocViewEditAction) => Promise<void>) }).__fdvEditGate : undefined
+      let refusedByTest: unknown      // (thrown where the service's own refusal comes from: at its turn, below)
+      if (gate) try { await (typeof gate === 'function' ? gate(action) : gate) } catch (error) { refusedByTest = error }
       try {
         if (drawn && view.failed) throw new NotebookTypingSkipped('An earlier typing edit failed.')
-        // moved by what other views did since: its blocks with it, and the text it was drawn with is not the paragraph's
-        const made = inTurn?.(action) ?? action
-        const movedBy = 'block' in made && 'block' in action ? made.block - action.block : 0
-        return await applyEdit(view, made, made === action ? drawn : drawn && { ...drawn, text: undefined }, { ...shape, last: shape.last + movedBy }, madeBy)
+        if (beforeEdit) await beforeEdit(atTurn ? editAtTurn(atTurn) : action, { text: textNow, html: htmlNow })
+        if (atTurn) {
+          const now = editAtTurn(atTurn)
+          if (now !== action) {
+            const blocksOf = (one: FastDocViewEditAction) => 'block' in one ? ('endBlock' in one ? one.endBlock : one.block) - one.block : -1
+            // moved by what other views did since: its blocks with it (counted when it was made, as above), else another edit, counted now
+            if ('block' in now && 'block' in action && now.action === action.action && blocksOf(now) === blocksOf(action)) shape = { ...shape, last: shape.last + now.block - action.block }
+            else shape = view.shapeOf?.(now) ?? { before: countOf(view), last: lastBlockOf(view, now) }
+            // the text it was drawn with, or made on, is not the paragraph's any more
+            drawn &&= { ...drawn, text: undefined }
+            if (place && 'block' in now) place = movedPlaceOf(place, now.block, waited.touched)
+          }
+          action = now
+        }
+        if (gate && refusedByTest) throw refusedByTest
+        return await applyEdit(view, action, drawn, shape, madeBy, atTurn, place)
       } catch (error) {
+        if (error instanceof FastDocViewDrawnEditTakenBack) {
+          paragraphTexts.clear()
+          throw error
+        }
         if (drawn) {
-          view.failed = true
+          editsLost++
           paragraphTexts.clear()
         }
-        if (!(error instanceof NotebookTypingSkipped)) await tellIfChanged()      // skipped: never sent
+        // skipped, or its text changed before its turn: the file is as it was (not sent, or refused and, the file opened again, not sent once more)
+        const isSent = !(error instanceof NotebookTypingSkipped || error instanceof FastDocViewTextChanged)
+        // (failed from now on: a view drawn again meanwhile is the one the user sees)
+        if (drawn) view.failed = true
+        const isAsItWas = isSent && await tellIfChanged()
+        if (drawn && isAsItWas && view.failed && drawn.takeBack?.()) {
+          view.failed = false
+          throw new FastDocViewDrawnEditTakenBack(error)
+        }
         throw error
       } finally {
+        editsWaiting.value--
+        if (isReplace(asked)) replacesWaiting--
         if (drawn) view.ahead--
         // the file has caught up with this view: drawn whole when another view's edit changed blocks meanwhile
         if (view.ahead === 0 && view.stale && views.has(view) && summary.value)
-          await reloadBlocks(await blockCount(), [view]).catch((error) => console.error('[notebooks] drawing the notebook again failed', error))
+          await reloadBlocks([view]).catch((error) => console.error('[notebooks] drawing the notebook again failed', error))
       }
     })
   }
@@ -586,19 +898,21 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /**
    * An edit failed: the service may have changed the copy before it did, and says so by its version. That not known either: the views read
    * what they show again, and the reply tells them (useFastDocViewDocument.ts whenTold); one whose drawn edit failed is drawn again by its editor.
+   * True: the file is as it was before the edit.
    */
-  async function tellIfChanged(): Promise<void> {
-    if (!copy) return
+  async function tellIfChanged(): Promise<boolean> {
+    if (!copy) return false
     try {
       const { version, blockCount: count } = await fastDocViewEdit(copy.documentId, { action: 'flush' })
-      if (version === copy.summary.version) return
+      if (version === copy.summary.version) return true
       paragraphTexts.clear()
       copy.noteContentChanged({ kind: 'all', version, blockCount: count })
     } catch (error) {
       console.error('[notebooks] what a failed edit left in the file is not known', error)
       paragraphTexts.clear()
-      await reloadBlocks(copy.summary.blockCount, caughtUp([...views].filter((view) => !view.failed)))
+      await reloadBlocks(caughtUp([...views].filter((view) => !view.failed)))
     }
+    return false
   }
 
   /**
@@ -606,7 +920,7 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
    * it, so the file must reach that count). Edits the view drew later are not in the file yet: not counted here.
    */
   async function applyEdit(view: NotebookView, action: FastDocViewEditAction, drawnAs: NotebookDrawnEdit | undefined,
-                           shape: { before: number; last: number }, madeBy?: unknown): Promise<FastDocViewEditResult> {
+                           shape: { before: number; last: number }, madeBy?: unknown, atTurn?: () => FastDocViewEditAction | null, place?: PlaceOfEdit | null): Promise<FastDocViewEditResult> {
     const drawn = !!drawnAs
     let { before, last } = shape
     const versionBefore = copy?.summary.version
@@ -622,7 +936,7 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       return { blockCount: view.blocks.value.length, version: 0, caretBlock: -1, hasEdits: false, canUndo: false, canRedo: false,
                recovered: false, droppedEdits: false, unformattedRuns: 0, skippedTables: 0 }
     }
-    if (discarded) {
+    if (view.discarded) {
       return { blockCount: before, version: 0, caretBlock: -1, hasEdits: false, canUndo: false, canRedo: false,
                recovered: false, droppedEdits: false, unformattedRuns: 0, skippedTables: 0 }
     }
@@ -642,9 +956,18 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     // the copy gone (service restart) or Word saved the file: opened again / the user asked, then the edit is made on it
     editTrail('apply', () => ({ action, drawn: drawnAs?.text ?? null, cached: 'block' in action ? paragraphTexts.get(action.block) ?? null : null }))
     const sent = performance.now()
-    const { value: result, reopened } = await onOpenCopy((id) => fastDocViewEdit(id, action)).catch(async (error: unknown) => {
+    let isTried = false
+    const { value: result, reopened } = await onOpenCopy(async (id) => {
+      if (place && place.opens !== opens) await checkPlace(id, place)
+      if (atTurn && isTried) action = editAtTurn(atTurn)
+      isTried = true
+      // drawn here already, or with more drawn after it (its numbers are not the file's): nothing to bring
+      const shown = drawn || view.ahead > 0 ? null : view.shownRange?.()
+      return shown ? fastDocViewEdit(id, action, shown) : fastDocViewEdit(id, action)
+    }).catch(async (error: unknown) => {
       if (EDIT_TRAIL_ON && 'block' in action) {
-        const fileText = await onOpenCopy((id) => fastDocViewParagraphText(id, action.block)).then((r) => r.value, () => null)
+        const { block } = action
+        const fileText = await onOpenCopy((id) => fastDocViewParagraphText(id, block)).then((r) => r.value, () => null)
         editTrail('refused', () => ({ action, fileText, message: String(error) }))
       }
       // the page's place and the file disagree: the service's typed error, with the block it was in (a range's own
@@ -662,7 +985,9 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     })
     editTiming(`service call ${action.action}`, sent)
     const told = performance.now()
+    const made = madeAs(action, result)
     hasUnsavedEdits.value = result.hasEdits
+    hasSteps = result.canUndo || result.canRedo
     const notesChanged = result.noteVersion !== undefined && result.noteVersion !== noteVersion && (action.action === 'note' ? 'text' : true)
     if (result.noteVersion !== undefined) noteVersion = result.noteVersion
     // the live test can have the next drawn Enter / join come back as a reopen would (test builds only): the 'all' path
@@ -673,40 +998,57 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     // known. Beside the version `before` was counted at: a blocks reply may have told that edit while this one was out
     const isOneMissed = !!copy && result.version > (versionBefore ?? copy.summary.version) + 1
     const whole = reopened || testWhole || isOneMissed
-    // an undo / redo: the ranges its steps changed, told as the edits told them (VS Code textModel.ts _applyUndo / _applyRedo ->
-    // _doApplyEdits send the same content-change events as an edit) - every other block and page is kept. Drawn whole only when a
-    // step reaches any block (a style, a section), or the counts do not add up
-    const undone = !whole && !drawn && (action.action === 'undo' || action.action === 'redo') && result.blocksChanged
-      && !result.blocksChanged.some((one) => one.isWhole)
-      && result.blocksChanged.reduce((count, one) => count + one.newLast - one.oldLast, before) === result.blockCount ? result.blocksChanged : null
+    // An edit, an undo and a redo alike tell the blocks they changed and what else reads otherwise (VS Code textModel.ts _applyUndo / _applyRedo ->
+    // _doApplyEdits send the same content-change events as an edit): every other block and page is kept. Drawn whole only when any block may look
+    // otherwise (a style, a section), or the counts do not add up.
+    const isStep = action.action === 'undo' || action.action === 'redo'
+    const fileTold = result.blocksChanged ?? [], shift = drawn ? drawnShift : result.blockCount - before
+    const own = last >= 0 && 'block' in action ? { first: action.block, oldLast: last, newLast: last + shift } : null
+    // a header or footer has no block of its own: what it changed of the body is what the file tells (the blocks holding the sections' properties)
+    const isBesideText = action.action === 'headerFooter' || action.action === 'linkHeaderFooter' || action.action === 'headerFooterText'
+    const isTold = !whole && !fileTold.some((one) => one.isWhole) && (fileTold.length === 0 ? isStep || isBesideText ? shift === 0 : !!own
+      : fileTold.reduce((sum, one) => sum + one.newLast - one.oldLast, 0) === shift && (!drawn || fileTold.length === 1))
+    // Drawn here, or with blocks more or fewer: by the blocks the edit is of (the places in the blocks after them move by it), the file's wider range named beside them.
+    // One change of text at a place too: the other views' places in its blocks go with their letters.
+    const isAtPlace = !isStep && !!replacedBy(made)
+    const cellsOf = (told: readonly FastDocViewBlocksChange[]) => (told.length > 0 && told.every((one) => one.cells) ? { added: told.reduce((sum, one) => sum + one.cells!.added, 0), removed: told.reduce((sum, one) => sum + one.cells!.removed, 0) } : undefined)
+    const stepText = result.stepText, stepChange = isStep ? stepChangeOf(stepText) : null
+    // (an undo over paragraphs: by those its text is of, as the edit it takes back)
+    const overParagraphs = stepChange && 'replaced' in stepChange && fileTold.length === 1 ? stepChange : null
+    const changes: { first: number; oldLast: number; newLast: number; reach?: PagedEditReach; changedBlocks?: readonly number[]; cells?: FastDocViewCellsMoved }[] | null = !isTold ? null
+      : overParagraphs ? [{ first: overParagraphs.first, oldLast: overParagraphs.oldLast, newLast: overParagraphs.newLast, reach: reachOf(fileTold[0]!, overParagraphs), cells: cellsOf(fileTold) }]
+      : fileTold.length === 0 ? own && !isStep ? [{ ...own, cells: cellsOf([]) }] : []
+      : fileTold.length === 1 && own && (drawn || shift !== 0 || isAtPlace) ? [{ ...own, reach: reachOf(fileTold[0]!, own), cells: cellsOf(fileTold) }]
+      : fileTold.map((one) => ({ first: one.first, oldLast: one.oldLast, newLast: one.newLast, reach: reachOf(one), changedBlocks: one.changedBlocks ?? undefined, cells: cellsOf([one]) }))
     // a letter or two moves no scroll bar; more text than a few lines since the lengths were last read does
-    typedSinceOutline += action.action === 'text' ? action.text.length + action.length : 0
-    const outlineKept = action.action === 'text' && result.outlineKept === true && typedSinceOutline < TYPED_BEFORE_OUTLINE
+    typedSinceOutline += made.action === 'text' ? made.text.length + made.length : 0
+    const outlineKept = made.action === 'text' && result.outlineKept === true && typedSinceOutline < TYPED_BEFORE_OUTLINE
     if (!outlineKept) typedSinceOutline = 0
-    // told to every other holder of the copy; the view that drew it (`origin`) knows it already
-    undone?.forEach((one, step) => copy?.noteContentChanged({ kind: 'blocks', version: result.version, first: one.first, oldLast: one.oldLast, newLast: one.newLast,
-      madeBy, notesChanged: step === 0 && notesChanged, renumbersFrom: one.renumbersFrom ?? undefined, changedBlocks: one.changedBlocks ?? undefined }))
-    if (!undone) copy?.noteContentChanged(!whole && last >= 0 && 'block' in action
-      ? { kind: 'blocks', version: result.version, first: action.block, oldLast: last, newLast: last + (drawn ? drawnShift : result.blockCount - before), textChange: textChangeOf(action),
-          replaced: replacedOf(action, last, drawn ? drawnShift : result.blockCount - before, result), origin: drawnAs?.origin, madeBy: madeBy ?? drawnAs?.origin, notesChanged,
-          outlineKept,
-          // a list item's place, a note more or less: the numbers in the blocks after follow
-          renumbersLists: (action.action === 'paragraph' && (action.list !== undefined || !!action.indentSteps)) || action.action === 'insertNote' || action.action === 'deleteNote',
-          // the edit's own blocks count otherwise in their lists now (a style, a sort, the first letter of a section's end): told by the file, an undo's as well
-          renumbersFrom: result.renumbersFrom ?? undefined,
-          changedBlocks: !drawn && result.blockCount === before && (action.action === 'replaceEach' || action.action === 'replacePlain') ? result.changedBlocks ?? undefined : undefined }
-      : { kind: 'all', version: result.version, blockCount: result.blockCount, notesChanged, origin: drawnAs?.origin, madeBy: madeBy ?? drawnAs?.origin, drawnShift: drawn ? drawnShift : undefined })
+    // what it did to the text, told with the blocks the edit is of
+    const text = isStep ? stepText && !(stepChange && 'replaced' in stepChange) ? 'none' : undefined : textChangesOf(made, !!own && own.first === own.oldLast && !drawn && shift === 0, result)
+    const textToldOf = (one: { first: number; oldLast: number; newLast: number }) => text === 'none' ? { textChanges: text, changeIn: isStep ? stepChange && 'changes' in stepChange ? stepChange : undefined : thingPutBy(made) }
+      : overParagraphs ? { replaced: overParagraphs.replaced }
+      : isStep ? { isTextUnknown: true }
+      : own && one.first === own.first && one.oldLast === own.oldLast ? { textChanges: text, replaced: replacedOf(made, last, shift, result) }
+      // (a pasted table's cells: only the file knows which block they are in)
+      : result.textChanges && one.first === one.oldLast && one.oldLast === one.newLast ? { textChanges: result.textChanges } : {}
+    for (const one of changes ?? []) noteTouched(view, one, text === 'none' && !stepText?.length && one.oldLast === one.newLast)
+    changes?.forEach((one, step) => copy?.noteContentChanged({ kind: 'blocks', version: result.version, ...one, ...textToldOf(one), origin: drawnAs?.origin, madeBy: madeBy ?? drawnAs?.origin,
+      notesChanged: step === 0 && notesChanged, outlineKept, drawn: step === changes.length - 1 ? result.drawn ?? undefined : undefined }))
+    // an edit made without its change told is between (isOneMissed): the content changed more than `madeBy` knows of
+    if (!changes) copy?.noteContentChanged({ kind: 'all', version: result.version, blockCount: result.blockCount, notesChanged, origin: drawnAs?.origin, madeBy: isOneMissed ? undefined : madeBy ?? drawnAs?.origin, drawnShift: drawn ? drawnShift : undefined,
+      cells: isOneMissed ? undefined : cellsOf(fileTold) })
+    // (drawn whole: the headers with it, their text may be of a style that changed)
+    const stories = changes && result.headerStories !== null ? result.headerStories ?? [] : null, othersShown = !changes || !!result.hasOtherHeaders
+    if (othersShown || stories === null || stories.length > 0) copy?.noteContentChanged({ kind: 'headers', version: result.version, stories, othersShown })
     const others = [...views].filter((one) => one !== view)
     const unexpected = !whole && last >= 0 && drawn && result.blockCount !== before
-    // an undo / redo has no block of its own (last < 0): told by its changed blocks it is redrawn as the range edit it takes back
-    if (action.action === 'undo' || action.action === 'redo') editTrail('undo / redo blocks', () => ({ action: action.action, changes: result.blocksChanged ?? null, whole: !undone }))
-    const reloadsAll = !undone && (whole || last < 0)
-    if (reloadsAll) editTrail('reload all', () => ({ action: action.action, reopened, testWhole, last, before, result: result.blockCount, isOneMissed }))
+    if (isStep) editTrail('undo / redo blocks', () => ({ action: action.action, changes: result.blocksChanged ?? null, whole: !changes }))
+    if (!changes) editTrail('reload all', () => ({ action: action.action, reopened, testWhole, last, before, result: result.blockCount, isOneMissed, told: fileTold }))
     // a drawn edit the file counts otherwise than the view drew it: a bug (the live test fails on this error)
     if (unexpected) console.error('[notebooks] a drawn edit was counted otherwise by the file: the views are drawn whole again',
       { action, before, result: result.blockCount, copy: copy?.summary.blockCount ?? null, ahead: view.ahead })
-    if (undone) for (const one of undone) await redrawRange(one.first, one.oldLast, one.newLast, views)
-    else if (reloadsAll || unexpected) {
+    if (!changes || unexpected) {
       // A view with drawn edits still queued after this one is drawn whole only once the file has them all (the finally
       // in edit()): drawing it now from the file would drop rows and typing it drew and has not sent yet.
       const ready = [...views].filter((one) => {
@@ -714,11 +1056,10 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
         one.stale = true
         return false
       })
-      await reloadBlocks(result.blockCount, ready)
+      await reloadBlocks(ready)
     }
-    else if (!drawn && 'block' in action) await redrawRange(action.block, last, last + result.blockCount - before, views)
-    else if (action.action === 'text') await redrawRange(action.block, action.block, action.block, others, true)
-    else await reloadBlocks(result.blockCount, caughtUp(others))      // an Enter or a join another view drew
+    // drawn by this view (a letter, an Enter, a join, lines typed over a selection): the others were told its blocks (noteContentChanged) and keep the rest
+    else for (const one of changes) await redrawRange(one.first, one.oldLast, one.newLast, drawn ? others : views, drawn)
     editTiming(`views redrawn ${action.action}`, told)
     if (result.hasEdits) scheduleSave()
     scheduleJournalToDisk()
@@ -746,11 +1087,27 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     })
   }
 
+  /** The headers and footers of the section holding `block`, after the edits queued before; none before the notebook is made. */
+  function headerFooterState(block: number): Promise<FastDocViewHeaderFooterState> {
+    return enqueue(async () => {
+      if (!summary.value) return NO_HEADERS_FOOTERS
+      return (await onOpenCopy((id) => fastDocViewHeaderFooterState(id, block))).value
+    })
+  }
+
+  /** The header or footer `story` as it is edited in place, after the edits queued before. */
+  function headerFooterText(story: number): Promise<FastDocViewHeaderFooterText> {
+    return enqueue(async () => {
+      if (!summary.value) return NO_HEADER_FOOTER_TEXT
+      return (await onOpenCopy((id) => fastDocViewHeaderFooterText(id, story))).value
+    })
+  }
+
   /** Paragraph `block`'s resolved look (Home > Paragraph, the Paragraph dialog), after the edits queued before; null before the notebook is made. */
-  function paragraphLooks(block: number, offset = 0, noteOrdinal = -1): Promise<FastDocViewParagraphLooks | null> {
+  function paragraphLooks(block: number, offset = 0, noteOrdinal = -1, partName?: string): Promise<FastDocViewParagraphLooks | null> {
     return enqueue(async () => {
       if (!summary.value) return null
-      return (await onOpenCopy((id) => fastDocViewParagraphLooks(id, block, offset, noteOrdinal))).value
+      return (await onOpenCopy((id) => fastDocViewParagraphLooks(id, block, offset, noteOrdinal, partName))).value
     })
   }
 
@@ -770,19 +1127,24 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     })
   }
 
-  function save(): Promise<void> {
-    return enqueue(saveNow)
+  /** Ctrl+S: the view sent its typing before this, or `ready` is it on its way. The save counts as asked for from now on. */
+  function save(ready?: Promise<unknown>): Promise<void> {
+    const count = typed.value
+    const queued = () => { sentUpTo(count); return savedInTurn() }
+    return whilePending(ready ? ready.then(queued) : queued())      // nothing to wait for: in the queue at once, before what is asked for next
   }
+  const savedInTurn = () => enqueue(async () => { await saveNow() })
 
   /**
    * The notebook deleted, after the edits queued before (saved first: the Recycle Bin holds its last text). Refused: it
    * stays open as it was. Deleted: every view leaves it, and the next one that asks for this notebook starts a new one.
+   * Answers the versions kept beside it, newest first: they stay, and the caller tells the user.
    */
-  function remove(permanent: boolean): Promise<void> {
+  function remove(permanent: boolean): Promise<string[]> {
     for (const view of views) view.beforeRedraw()      // typing another window has not sent yet goes first
     return enqueue(async () => {
       await journalWritten()
-      if (!summary.value || !path) return
+      if (!summary.value || !path) return []
       await saveNow()
       if (hasUnsavedEdits.value) throw new NotebookNotDeleted('busy')
       const id = summary.value.documentId
@@ -790,13 +1152,16 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
       if (refused) throw new NotebookNotDeleted(refused)
       deleted = true
       // the crash journal goes with the notebook (this closes the service's copy too)
-      await fastDocViewEdit(id, { action: 'revert' }).catch((error) => console.error('[notebooks] dropping the deleted notebook\'s journal failed', error))
+      await fastDocViewEdit(id, { action: 'deleted' }).catch((error) => console.error('[notebooks] dropping the deleted notebook\'s journal failed', error))
       const held = copy
       copy = null
       summary.value = null
       forget()
       for (const view of [...views]) view.deleted()
       await held?.release().catch((error) => console.error('[notebooks] closing the deleted notebook failed', error))
+      const kept = await fastDocViewKeptVersions(path, [], true).catch(() => [])
+      keptVersionPaths.delete(path)
+      return kept
     })
   }
 
@@ -805,6 +1170,7 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     // the copy's holders follow it to the new id (no reopen, no redraw)
     copy?.replace(saved.summary!)
     summary.value = saved.summary!
+    fileStamp = saved.summary!.fileStamp ?? null
     if (!saved.historyKept) firstView()?.notify('undoDropped')      // the old text undo needs could not be kept (a full disk)
     hasUnsavedEdits.value = false      // the saved file holds the same paragraphs: their texts stay known
   }
@@ -814,41 +1180,54 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
 
   /**
    * Writes the edits into the file now; the service reopens it (a new document id, the same blocks). Word saved the
-   * file meanwhile: the user chooses whose version stays. Word holds the file: tried again in a few seconds.
+   * file meanwhile: the user chooses whose version stays. Word holds the file: tried again in a few seconds. Answers whether the file holds this version now.
    */
-  async function saveNow(): Promise<void> {
+  async function saveNow(): Promise<boolean> {
     await journalWritten()
-    if (!summary.value || !hasUnsavedEdits.value) return
+    if (!summary.value || !hasUnsavedEdits.value) return true
     let saved: FastDocViewSaveResult
     isSaving = true
     try {
       saved = (await onOpenCopy((id) => fastDocViewSaveEdits(id))).value
       if (saved.changedOutside) {
-        await resolveChangedOutside()
+        const isWritten = await resolveChangedOutside()
         toldFileBusy = false
-        return
+        return isWritten
       }
     } catch (error) {
       if (!isFileBusy(error)) throw error
       if (!savesByItself()) {
         firstView()?.notify('fileBusyNotSaved')
-        return
+        return false
       }
       if (!toldFileBusy) firstView()?.notify('fileBusy')
       toldFileBusy = true
-      setTimeout(() => { void enqueue(saveAgain).catch(reportSaveError) }, SAVE_RETRY_AFTER_MS)
-      return
+      saveAgainLater()
+      return false
     } finally { isSaving = false }
     toldFileBusy = false
     adoptSaved(saved)
-    await startEditing()
+    await onOpenCopy(() => startEditing(path!))      // (changed again since: opened again)
+    return true
   }
 
-  /** The save after a refused one; a user's file no view shows any more is let go once it is written. */
+  let nextSave: ReturnType<typeof setTimeout> | undefined
+  /** One save waits at a time, whoever asks for it. */
+  function saveAgainLater(): void {
+    clearTimeout(nextSave)
+    nextSave = setTimeout(() => { void whilePending(enqueue(saveAgain)).catch(reportSaveError) }, SAVE_RETRY_AFTER_MS)
+  }
+
+  /** The save after a refused one. What no view shows any more is let go then: a user's file once it is written, a notebook once its edits are safe. */
   async function saveAgain(): Promise<void> {
     if (!summary.value || !savesByItself()) return
-    await saveNow()
-    if (location.filePath && views.size === 0 && !hasUnsavedEdits.value) await letGo()
+    if (views.size > 0 || location.filePath) {
+      await saveNow()
+      if (views.size === 0 && !hasUnsavedEdits.value) await letGo()
+      return
+    }
+    await saveNow().catch((error) => console.error('[notebooks] saving a held notebook failed', error))
+    await letGoOnceSafe()
   }
 
   /** Save failures are told once, by the first view. */
@@ -857,7 +1236,7 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
     if (first) first.onSaveError(error)
     else console.error('[notebooks] save failed', error)
   }
-  const scheduleSave = useDebounceFn(() => { if (savesByItself() && !savedElsewhere) void save().catch(reportSaveError) }, SAVE_AFTER_MS)
+  const scheduleSave = useDebounceFn(() => { if (savesByItself() && !savedElsewhere) void whilePending(savedInTurn()).catch(reportSaveError) }, SAVE_AFTER_MS)
 
   async function journalToDisk(): Promise<void> {
     if (summary.value && hasUnsavedEdits.value) await fastDocViewEdit(summary.value.documentId, { action: 'flush' })
@@ -891,24 +1270,24 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   function recover(documentId: string): Promise<void> {
     return enqueue(async () => {
       if (summary.value?.documentId !== documentId) return
-      await onOpenCopy((id) => fastDocViewEdit(id, { action: 'flush' }))
+      await onOpenCopy(isThere)
     })
   }
 
   /** The text from [block, offset] to [endBlock, endOffset), after the edits queued before (copy / cut over a long selection). */
-  function selectionText(block: number, offset: number, endBlock: number, endOffset: number): Promise<string> {
-    return enqueue(async () => {
-      if (!summary.value) return ''
-      return (await onOpenCopy((id) => fastDocViewSelectionText(id, block, offset, endBlock, endOffset))).value
-    })
+  function selectionText(block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides): Promise<string> {
+    return enqueue(() => textNow(block, offset, endBlock, endOffset, sides))
+  }
+  async function textNow(block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides): Promise<string> {
+    return summary.value ? (await onOpenCopy((id) => fastDocViewSelectionText(id, block, offset, endBlock, endOffset, sides))).value : ''
   }
 
   /** The same range as clipboard HTML (copy / cut over paragraphs), after the edits queued before. */
-  function selectionHtml(block: number, offset: number, endBlock: number, endOffset: number): Promise<string> {
-    return enqueue(async () => {
-      if (!summary.value) return ''
-      return (await onOpenCopy((id) => fastDocViewSelectionHtml(id, block, offset, endBlock, endOffset))).value
-    })
+  function selectionHtml(block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides): Promise<string> {
+    return enqueue(() => htmlNow(block, offset, endBlock, endOffset, sides))
+  }
+  async function htmlNow(block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides): Promise<string> {
+    return summary.value ? (await onOpenCopy((id) => fastDocViewSelectionHtml(id, block, offset, endBlock, endOffset, sides))).value : ''
   }
 
   /**
@@ -931,12 +1310,17 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /** Consecutive blocks' texts for the page's own find, as the edits queued before left them (in the same queue as `find`). */
   function findTexts(fromBlock: number, maxBlocks: number, containing?: string) {
     return enqueue(async () => summary.value ? (await onOpenCopy((id) => fastDocViewFindTexts(id, fromBlock, maxBlocks, containing))).value
-      : { texts: [], marks: [], nextBlock: -1, reachedEnd: true })
+      : { texts: [], marks: [], edges: [], nextBlock: -1, reachedEnd: true })
   }
 
-  /** A step of the page's own find for a plain text, searched in the service (in the same queue as `find`). */
-  function findPlain(find: FastDocViewPlainFind, ...range: [fromBlock: number, fromOffset: number, endBlock: number, endOffset: number, limit: number]) {
-    return enqueue(async () => summary.value ? (await onOpenCopy((id) => fastDocViewFindPlain(id, find, ...range))).value : { places: [], nextBlock: -1 })
+  /** A step of the page's own find, searched in the service (in the same queue as `find`): over soon (50 ms for a match, whatever it takes), so what is queued behind it goes on. */
+  function findPlain(finder: string, find: FastDocViewPlainFind, ...range: [fromBlock: number, fromOffset: number, endBlock: number, endOffset: number, limit: number, more?: FastDocViewPlainFindMore]) {
+    return enqueue(async () => summary.value ? (await onOpenCopy((id) => fastDocViewFindPlain(id, finder, find, ...range))).value : { places: [], nextBlock: -1 })
+  }
+
+  /** Where the selected cells' text stands, as the edits queued before left it (in the same queue as `find`). */
+  function cellPlaces(block: number, cells: number[], isCell: boolean) {
+    return enqueue(async () => summary.value ? (await onOpenCopy((id) => fastDocViewCellPlaces(id, block, cells, isCell))).value : cells)
   }
 
   /** Resolves once every edit queued before has been made (and told to the copy's holders). */
@@ -947,18 +1331,25 @@ function createSharedNotebook(location: NotebookLocation, forget: () => void) {
   /** Every view drawn from the file again (after an IME composed in the DOM, or a drawn edit failed). */
   function reloadAll(): Promise<void> {
     return enqueue(async () => {
-      if (summary.value) await reloadBlocks(await blockCount())
+      if (summary.value) {
+        await isThere(summary.value.documentId)      // a service that does not answer is told, not drawn from
+        await reloadBlocks()
+      }
       else for (const view of views) view.blocks.value = empty()
     })
   }
 
   return {
     summary, hasUnsavedEdits, isLoading,
-    isUserFile: !!location.filePath, savesByItself, hasUnsaved, noteTyped, keepRecovered,
+    isUserFile: !!location.filePath, savesByItself, hasUnsaved, noteTyped, inputsWait, keepRecovered,
     /** The user was told where the rescued edits are. */
     rescuedTold: () => { if (path) rescuedPaths.delete(path) },
-    attach, detach, edit, drawLocally, save, saveHeld, saveAs, discard, revertToFile, leave, remove, paragraphText, knownText, reloadAll, recover, selectionText, selectionHtml, noteText, noteProperties, paragraphLooks, quickStyles, editHistory, find, findPlaces, findPlain, findTexts, settled,
+    attach, detach, edit, drawLocally, save, saveHeld, saveAs, discard, revertToFile, takeBack, leave, remove, paragraphText, knownText, reloadAll, recover, selectionText, selectionHtml, noteText, noteProperties, headerFooterState, headerFooterText, paragraphLooks, quickStyles, editHistory, find, findPlaces, findPlain, cellPlaces, findTexts, settled,
     filePath: () => path,
+    afterPendingSave,
+    isSaved: () => !hasUnsaved() && !pendingSave,
+    isReplacing: () => replacesWaiting > 0,
+    opens: () => opens,
   }
 }
 
@@ -977,10 +1368,14 @@ export function useNotebookDocument() {
     keptAsCopy: () => {},
     notify: () => {},
     deleted: () => {},
+    hasInputsWaiting: false,
     ahead: 0,
     stale: false,
     failed: false,
+    discarded: false,
   }
+  /** This window's find, among those of the others on the same copy; a Replace All that reads its matches first is one of its own: another find may be typed meanwhile. */
+  const finder = crypto.randomUUID()
   const shared = shallowRef<SharedNotebook | null>(null)
   let sharedKey: string | null = null
 
@@ -1034,44 +1429,56 @@ export function useNotebookDocument() {
     hasUnsavedEdits: computed(() => shared.value?.hasUnsaved() ?? false),
     isLoading: computed(() => shared.value?.isLoading.value ?? false),
     load, close,
-    edit: (action: FastDocViewEditAction, drawn?: NotebookDrawnEdit, madeBy?: unknown, inTurn?: NotebookEditInTurn) => current().edit(view, action, drawn, madeBy, inTurn),
-    drawLocally: (first: number, removed: number, texts: [number, string][]) =>
-      current().drawLocally(view, first, removed, texts),
-    save: () => shared.value?.save() ?? Promise.resolve(),
-    saveHeld: () => shared.value?.saveHeld() ?? Promise.resolve(false),
+    edit: (action: FastDocViewEditAction, drawn?: NotebookDrawnEdit, madeBy?: unknown, atTurn?: () => FastDocViewEditAction | null, beforeEdit?: FastDocViewBeforeEdit) => current().edit(view, action, drawn, madeBy, atTurn, beforeEdit),
+    drawLocally: (first: number, removed: number, added: number, texts: [number, string][]) =>
+      current().drawLocally(view, first, removed, added, texts),
+    isSaved: () => shared.value?.isSaved() ?? true,
+    /** A replace is asked for and not over: what is asked after it waits. */
+    isReplacing: () => shared.value?.isReplacing() ?? false,
+    save: (ready?: Promise<unknown>) => shared.value?.save(ready) ?? Promise.resolve(ready).then(() => {}),
+    /** Whether the file holds every edit now. */
+    saveHeld: async (ready?: Promise<unknown>) => await (shared.value?.saveHeld(ready) ?? ready) === 'written',
     saveAs: (targetPath: string) => current().saveAs(targetPath),
     revertToFile: () => shared.value?.revertToFile() ?? Promise.resolve(),
     leave: () => shared.value?.leave() ?? Promise.resolve(),
     keepRecovered: () => shared.value?.keepRecovered(),
     rescuedTold: () => shared.value?.rescuedTold(),
     noteTyped: (composing: boolean) => shared.value?.noteTyped(composing),
-    remove: (permanent: boolean) => shared.value?.remove(permanent) ?? Promise.resolve(),
+    inputsWait: (areWaiting: boolean) => shared.value?.inputsWait(view, areWaiting),
+    remove: (permanent: boolean) => shared.value?.remove(permanent) ?? Promise.resolve([]),
     paragraphText: (index: number, keepsCodes?: boolean) => current().paragraphText(view, index, keepsCodes),
     knownText: (index: number) => shared.value?.knownText(view, index),
     reloadAll: () => shared.value?.reloadAll() ?? Promise.resolve(),
     filePath: () => shared.value?.filePath() ?? null,
+    opens: () => shared.value?.opens() ?? 0,
     /** The copy `documentId` failed a view's read (gone, changed on disk): brought back by the notebook (see recover). */
     recover: (documentId: string) => shared.value?.recover(documentId) ?? Promise.resolve(),
-    selectionText: (block: number, offset: number, endBlock: number, endOffset: number) =>
-      shared.value?.selectionText(block, offset, endBlock, endOffset) ?? Promise.resolve(''),
-    selectionHtml: (block: number, offset: number, endBlock: number, endOffset: number) =>
-      shared.value?.selectionHtml(block, offset, endBlock, endOffset) ?? Promise.resolve(''),
+    selectionText: (block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides) =>
+      shared.value?.selectionText(block, offset, endBlock, endOffset, sides) ?? Promise.resolve(''),
+    selectionHtml: (block: number, offset: number, endBlock: number, endOffset: number, sides?: FastDocViewSelectionSides) =>
+      shared.value?.selectionHtml(block, offset, endBlock, endOffset, sides) ?? Promise.resolve(''),
     noteText: (block: number, ordinal: number) => shared.value?.noteText(block, ordinal) ?? Promise.resolve(NO_NOTE_TEXT),
     noteProperties: () => shared.value?.noteProperties() ?? Promise.resolve(DEFAULT_NOTE_PROPERTIES),
-    paragraphLooks: (block: number, offset?: number, noteOrdinal?: number) => shared.value?.paragraphLooks(block, offset, noteOrdinal) ?? Promise.resolve(null),
+    headerFooterState: (block: number) => shared.value?.headerFooterState(block) ?? Promise.resolve(NO_HEADERS_FOOTERS),
+    headerFooterText: (story: number) => shared.value?.headerFooterText(story) ?? Promise.resolve(NO_HEADER_FOOTER_TEXT),
+    paragraphLooks: (block: number, offset?: number, noteOrdinal?: number, partName?: string) => shared.value?.paragraphLooks(block, offset, noteOrdinal, partName) ?? Promise.resolve(null),
     quickStyles: () => shared.value?.quickStyles() ?? Promise.resolve(null),
     editHistory: () => shared.value?.editHistory() ?? Promise.resolve(NO_EDIT_HISTORY),
     settled: () => shared.value?.settled() ?? Promise.resolve(),
     find: (options: FastDocViewFindOptions, fromBlock: number, maxBlocks: number) =>
       shared.value?.find(options, fromBlock, maxBlocks) ?? Promise.resolve({ hitBlocks: [], hitCounts: [], nextBlock: -1, reachedEnd: true }),
     findPlaces: (options: FastDocViewFindOptions, blocks: readonly number[]) => shared.value?.findPlaces(options, blocks) ?? Promise.resolve([]),
-    findPlain: (find: FastDocViewPlainFind, ...range: [fromBlock: number, fromOffset: number, endBlock: number, endOffset: number, limit: number]) => shared.value?.findPlain(find, ...range) ?? Promise.resolve({ places: [], nextBlock: -1 }),
-    findTexts: (fromBlock: number, maxBlocks: number, containing?: string) => shared.value?.findTexts(fromBlock, maxBlocks, containing) ?? Promise.resolve({ texts: [], marks: [], nextBlock: -1, reachedEnd: true }),
+    findPlain: (find: FastDocViewPlainFind, fromBlock: number, fromOffset: number, endBlock: number, endOffset: number, limit: number, more?: FastDocViewPlainFindMore) =>
+      shared.value?.findPlain(more?.replaceText === undefined ? finder : `${finder} replace`, find, fromBlock, fromOffset, endBlock, endOffset, limit, more) ?? Promise.resolve({ places: [], nextBlock: -1 }),
+    cellPlaces: (block: number, cells: number[], isCell: boolean) => shared.value?.cellPlaces(block, cells, isCell) ?? Promise.resolve(cells),
+    findTexts: (fromBlock: number, maxBlocks: number, containing?: string) => shared.value?.findTexts(fromBlock, maxBlocks, containing) ?? Promise.resolve({ texts: [], marks: [], edges: [], nextBlock: -1, reachedEnd: true }),
     /** A view drawing no blocks (FastDocViewPage's editor): how it counts its edits' shapes, and its redraw from the file. */
-    attachDrawer: (hooks: { shapeOf: NotebookView['shapeOf']; beforeRedraw: () => void; redrawn: () => void; flush: () => Promise<void> }) => {
+    attachDrawer: (hooks: { shapeOf: NotebookView['shapeOf']; shownRange?: NotebookView['shownRange']; beforeRedraw: () => void; redrawn: () => void; flush: () => Promise<void>; isBusy?: () => boolean }) => {
       view.shapeOf = hooks.shapeOf
+      view.shownRange = hooks.shownRange
       view.beforeRedraw = hooks.beforeRedraw
       view.flush = hooks.flush
+      view.isBusy = hooks.isBusy
       view.redrawn = hooks.redrawn
     },
     onSaveFailed: (handler: (error: unknown) => void) => { view.onSaveError = handler },
@@ -1082,6 +1489,6 @@ export function useNotebookDocument() {
       view.keptAsCopy = keptAsCopy
     },
     onDeleted: (handler: () => void) => { view.deleted = handler },
-    onNotice: (handler: (notice: NotebookNotice, path?: string) => void) => { view.notify = handler },
+    onNotice: (handler: NotebookView['notify']) => { view.notify = handler },
   }
 }

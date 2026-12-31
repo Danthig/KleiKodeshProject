@@ -5,10 +5,10 @@
 // saved page index, search marks, read-aloud, Ctrl+A and the thumbnails' source. What a document type adds (its service
 // calls, pictures, notes, own layout of tabs and the like, its stylesheet scope) comes in through the props.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { useDebounceFn, useEventListener } from '@vueuse/core'
-import { WindowedScroller, type WindowedScrollerApi, type WindowedScrollerMoveSource } from 'vue-windowed-scroller'
+import { until, useDebounceFn, useEventListener } from '@vueuse/core'
+import { WindowedScroller, WindowedScrollerRowSizes, type WindowedScrollerApi, type WindowedScrollerMoveSource } from 'vue-windowed-scroller'
 import { isPaperColor, readableTextOn } from '@/utils/paperColor'
-import { PAGED_LAYOUT_VERSION, PagedView, decodePagedLayout, encodePagedLayout, type PagedDocumentSource, type PagedViewSnapshot, type ReadingAnchor, type PagedFit, type PagedScrollMode, type PagedSpreadMode, type PagedViewport } from '@fast-doc-view-paged'
+import { PAGED_LAYOUT_VERSION, PagedView, decodePagedLayout, encodePagedLayout, type PagedDocumentSource, type PagedEditReach, type PagedViewSnapshot, type ReadingAnchor, type PagedFit, type PagedScrollMode, type PagedSpreadMode, type PagedViewport } from '@fast-doc-view-paged'
 import TopProgressBar from '@/components/TopProgressBar.vue'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { ZOOM_CONFIG } from '@/composables/useZoom'
@@ -20,6 +20,7 @@ import { useSelectAllInContainer } from '@/composables/useSelectAllInContainer'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { useHostResizeObserver } from '@/composables/useHostResizeObserver'
 import PagedViewRow from './PagedViewRow.vue'
+import { usePagedArrowKeys } from './usePagedArrowKeys'
 import type { PagedThumbnailSource } from './PagedThumbImage.vue'
 
 /** Where a document's finished page index is kept between openings (a compact binary, about 6 bytes a page). */
@@ -70,8 +71,12 @@ const props = defineProps<{
    * the selection stay mounted, and Ctrl+A is the editor's.
    */
   editable?: boolean
+  /** Another view of the document is open: its edits leave the reader's text here where it is, unless the focus is here. */
+  isEditedElsewhere?: () => boolean
   /** A page was drawn (its text is in): the document type's own work on it (editing locks, the caret put back). */
   pageFilled?: (page: HTMLElement) => void
+  /** Told before a page's text is drawn, what it takes the place of still standing. */
+  beforePageFilled?: () => void
   /** A row's pages were drawn or its row taken out (PagedViewRow): pages may have gone or moved to another row. */
   rowDrawn?: () => void
 }>()
@@ -82,6 +87,8 @@ const emit = defineEmits<{
   /** The block at the top changed: the tab's reading position. */
   /** byJump: the top moved because the view jumped (search step, TOC, link), not because the reader scrolled. */
   topBlock: [block: number, byJump: boolean]
+  /** The reader scrolled (wheel, touch, keys, the bar), one per scroll event; a landing or the view keeping its place is not that. */
+  readerMove: []
   /** The exact reading position (page start + px below it), saved with the tab. */
   position: [anchor: ReadingAnchor]
   /** The view changed the zoom itself (a fit): the zoom percent. */
@@ -142,12 +149,20 @@ let disposed = false
 
 // ── The rows the scroller lists (PagedView rows: they grow as the layout goes) ──
 const rowCount = ref(0)
-const rowSizes = shallowRef<Float64Array>(new Float64Array(0))
+/** Their sizes, as told: whole once (rowsReplaced), then a change at a time (rowsChanged). */
+const rowSizes = shallowRef(WindowedScrollerRowSizes.of([]))
 const crossSize = ref(0)
 /** Bumped on every change of the rows: the rows shown are drawn again. */
 const rowsVersion = ref(0)
 /** How the scroller lists the rows (PagedView.arrangement): a change of axis, direction or snapping makes a new scroller. */
 const arrangement = shallowRef<ReturnType<PagedView['arrangement']>>({ axis: 'vertical', isRightToLeft: false, snap: false })
+// Left / Right turn the page while reading: Left is the next one, as the toolbar's page buttons; pages in a row from left to right: Right.
+usePagedArrowKeys(host, {
+  isEditable: () => props.editable,
+  isNextLeft: () => arrangement.value.axis !== 'horizontal' || arrangement.value.isRightToLeft,
+  isPageFit: () => props.fit === 'page',
+  turnPage: (step) => { view.value?.turnPage(step) },
+})
 /** Where the scroller opens: set once the layout has reached the reading position (the scroller is created then, at it). */
 const opening = shallowRef<{ row: number; offset: number } | null>(null)
 const scrollerKey = ref(0)
@@ -158,7 +173,6 @@ function readRows() {
   const shown = view.value
   if (!shown) return
   rowCount.value = shown.rowCount
-  rowSizes.value = shown.rowSizes
   crossSize.value = shown.rowCrossSize()
   rowLead.value = shown.rowLead()
   rowsVersion.value++
@@ -187,20 +201,36 @@ const viewport: PagedViewport = {
     const element = host.value ?? scope.value
     return element ? { width: element.clientWidth, height: element.clientHeight } : { width: 0, height: 0 }
   },
-  showRow: (row, offset) => scroller.value ? scroller.value.scrollToIndex(row, { offsetPx: offset }) : Promise.resolve(false),
+  async showRow(row, offset) {
+    // a jump while the view opens: its rows are not there yet (PagedView asks again if the place is another row by then)
+    if (!scroller.value) await until(scroller).toBeTruthy()
+    return disposed ? false : scroller.value!.scrollToIndex(row, { offsetPx: offset })
+  },
+  isRowShown: (row) => scroller.value?.isRowRendered(row) ?? false,
   scrollAcross(left) {
     pendingAcross = left
     // after the rows took their new size (the next render)
     void nextTick(applyAcross)
   },
+  // VS Code: viewModelImpl.ts onDidChangeContentOrInjectedText (!_hasFocus && getAttachedEditorCount() >= 2)
+  holdsText: () => !!props.isEditedElsewhere?.() && !(hostWindow.document.hasFocus() && host.value?.contains(hostWindow.document.activeElement)),
   rowsChanged(change) {
     // rows taken out with what they hold (the caret): told in the live test's log, with the layout that did it
-    if (change.removed > 0) editTrail('page rows replaced', () => ({ ...change, rows: view.value?.rowCount, ...view.value?.regionsTrail() }))
-    if (change.removed > 0 || change.inserted > 0) scroller.value?.replaceRows(change.at, change.removed, change.inserted)
+    if (change.removed > 0) editTrail('page rows replaced', () => ({ at: change.at, removed: change.removed, inserted: change.inserted, rows: view.value?.rowCount, ...view.value?.regionsTrail() }))
+    if (change.removed > 0 || change.inserted > 0) {
+      scroller.value?.replaceRows(change.at, change.removed, change.inserted)
+      // the selection's rows go with their pages (found again from the selection once drawn)
+      const { at, removed, inserted } = change
+      if (pinnedRows.value.some((row) => row >= at)) pinnedRows.value = pinnedRows.value.flatMap((row) => row < at ? [row] : row < at + removed ? [] : [row + inserted - removed])
+    }
+    // (told while the view opens too: it is the only word of them)
+    rowSizes.value = change.sizes.reduce((sizes, { at, removed, added }) => sizes.replaced(at, removed, added), rowSizes.value)
     readRows()
+    return nextTick()
   },
-  rowsReplaced(start) {
+  rowsReplaced(start, sizes) {
     editTrail('page rows all replaced', () => ({ start, rows: view.value?.rowCount, ...view.value?.regionsTrail() }))
+    rowSizes.value = WindowedScrollerRowSizes.of(sizes)
     readRows()
     if (!opening.value) return                                   // not open yet: it opens where the reading position is then
     const next = view.value!.arrangement()
@@ -253,6 +283,7 @@ function onMove(source: WindowedScrollerMoveSource) {
   if (!shown) return
   reportPage()
   if (!positionReady) return
+  if (source === 'reader') emit('readerMove')
   const top = shown.topBlock()
   if (top !== lastTop) { lastTop = top; emit('topBlock', top, source === 'landing') }
   const anchor = shown.position()
@@ -266,6 +297,9 @@ function onMoveEnd(source: WindowedScrollerMoveSource) {
 function onOpened() {
   isScrollerOpen = true
   positionReady = true
+  // a fit is made for the window beside its scrollbars, which are there only now; the size told before a page was laid out fitted
+  // nothing. LibreOffice does it whenever its edit window has its size (viewport.cxx SwView::OuterResizePixel, InnerResizePixel)
+  if (props.fit) view.value?.viewportResized()
   applyAcross()
   reportPage()
 }
@@ -299,18 +333,19 @@ onMounted(async () => {
     if (disposed || !engineHost.value) return
     // a finished layout from the disk is not saved again; a part-finished one is, once it completes
     const startSnapshot = saved
-    layoutSaved = startSnapshot !== undefined && startSnapshot.layout.regions.every(region => region.kind === 'run') && startSnapshot.layout.regions.at(-1)?.kind === 'run'
-      && (startSnapshot.layout.regions.at(-1) as { run: { next: unknown } }).run.next === null
+    // (a kept view left right after an edit has runs that have not met: not finished)
+    layoutSaved = startSnapshot !== undefined && startSnapshot.layout.regions.length > 0 && startSnapshot.layout.regions.every(region => region.kind === 'run' && region.run.next === null)
     const shown = new PagedView(engineHost.value, source, {
       zoom: props.zoom / ZOOM_CONFIG.DEFAULT, decorate: props.decorate, levelColumnEnds: props.levelColumnEnds,
       fit: props.fit ?? null,
-      // the page number in Hebrew numerals (gematria), as a sefer is numbered, whatever the document's own format
+      // the page number in Hebrew numerals (gematria), as a sefer is numbered, where the document names no format of its own
       markerNumberFormat: 'hebrew1',
       scrollMode: props.scrollMode ?? 'vertical',
       spread: props.spread ?? 'none',
       onZoomChange: zoom => emit('zoomChange', zoom * ZOOM_CONFIG.DEFAULT),
       snapshot: startSnapshot,
       viewport,
+      onBeforePageFilled: () => props.beforePageFilled?.(),
       onPageFilled: (page) => { props.pageFilled?.(page); markCurrentMatch(page); paintReadAloudWord() },
       onLayoutProgress: percent => {
         layoutPercent.value = percent
@@ -319,6 +354,8 @@ onMounted(async () => {
         if (percent === null && !layoutSaved && view.value) { layoutSaved = true; void saveLayout(view.value.snapshot()).catch(logged('PagedViewHost: save layout')) }
       },
     })
+    // every way blocks are laid out later (shown, or an idle step): an edit of several paragraphs is one of them
+    shown.onDirtyMeasured = dirtyMeasured
     view.value = shown
     // the kept position is used only when the tab still is where it was left (a toggle to the continuous view and back, or a jump from
     // elsewhere, opens at its block); the kept pages are used either way
@@ -512,7 +549,12 @@ const dirtyMeasured = (changed: Promise<{ fromPage: number; toPage: number } | n
 
 defineExpose({
   /** Shows block `block` at the top (the TOC, search, links, line and section steps). */
-  jumpToBlock: (block: number) => view.value?.jumpToBlock(block).catch(logged('PagedViewHost: jumpToBlock')),
+  jumpToBlock: async (block: number) => {
+    if (!view.value) await until(view).toBeTruthy()              // its document still opens
+    await view.value!.jumpToBlock(block).catch(logged('PagedViewHost: jumpToBlock'))
+  },
+  /** The page of a caret's place brought in; nothing moves when the scroller has it (the editor shows the caret's own line once drawn). */
+  revealBlock: (block: number, offset?: number, sideOf?: (page: HTMLElement) => number | null) => view.value?.revealBlock(block, offset, sideOf).catch(logged('PagedViewHost: revealBlock')),
   /** A search step: the current match shown, its mark centred. */
   revealCurrentMatch,
   goToPage: (page: number) => view.value?.goToPage(page).catch(logged('PagedViewHost: goToPage')),
@@ -522,11 +564,12 @@ defineExpose({
   topBlock: () => (opening.value != null && view.value ? view.value.topBlock() : props.initialBlock),
   /**
    * An edit replaced blocks [first, oldLast] by [first, newLast]: the pages from the edited one on are laid out again, the
-   * pages showing changed blocks drawn again - all but `keep`, the page typed into, while its start and size stay.
+   * pages showing changed blocks drawn again - all but `keep`, the page typed into, while its start and size stay. `reach`:
+   * the blocks elsewhere that read otherwise (PagedEditReach); every other one is kept.
    */
-  blocksChanged: async (first: number, oldLast: number, newLast: number, keep: HTMLElement | null = null, drawnHtml?: string) => {
+  blocksChanged: async (first: number, oldLast: number, newLast: number, reach: PagedEditReach, keep: HTMLElement | null = null, drawnHtml?: string) => {
     layoutSaved = false                                           // laid out again: saved again once complete
-    dropThumbnails(await view.value?.blocksChanged(first, oldLast, newLast, keep, drawnHtml))
+    dropThumbnails(await view.value?.blocksChanged(first, oldLast, newLast, reach, keep, drawnHtml))
     editTrail('pages laid out', () => ({ first, oldLast, newLast, ...view.value?.regionsTrail() }))
   },
   /**
@@ -537,20 +580,27 @@ defineExpose({
     const shown = view.value
     if (!shown) return
     layoutSaved = false
-    shown.onDirtyMeasured ??= dirtyMeasured
     await shown.blocksRefetched(first, last)
   },
   /**
    * An edit changed blocks in place, their count kept (a Replace All): `pairs` = [first, last, ...], the blocks really changed.
-   * Only those are laid out again: the shown pages now, the rest when idle (PagedView.blocksChangedInPlace).
+   * Only those and what they reach are laid out again: the shown pages now, the rest when idle (PagedView.blocksChangedInPlace).
    */
-  blocksChangedInPlace: async (pairs: readonly number[]) => {
+  blocksChangedInPlace: async (pairs: readonly number[], reach: PagedEditReach) => {
     const shown = view.value
     if (!shown) return
     layoutSaved = false
-    shown.onDirtyMeasured ??= dirtyMeasured
-    await shown.blocksChangedInPlace(pairs)
+    await shown.blocksChangedInPlace(pairs, reach)
   },
+  /** Headers and footers changed: those whose text did (null: any may have); `refresh`, where the sections may show others, reads those again (PagedView.headersChanged). */
+  headersChanged: async (stories: readonly number[] | null, refresh?: () => Promise<void>) => {
+    const shown = view.value
+    if (!shown) { await refresh?.(); return }
+    layoutSaved = false
+    await shown.headersChanged(stories, refresh)
+  },
+  /** The browser changed the drawn block `node` is in (typing): it is drawn anew with its page (PagedView.typedInto). */
+  typedInto: (node: Node) => view.value?.typedInto(node),
   /** The scrolling element (Ctrl+wheel zoom listens on it): the scroller's viewport, null until the view opened. */
   hostElement: () => host.value,
   state: () => view.value && { ...view.value.state(), idleSteps: view.value.idleSteps },
@@ -594,7 +644,7 @@ function pageAt(rect: DOMRect): HTMLElement | null {
         v-if="view && opening"
         :key="scrollerKey"
         ref="scroller"
-        class="paged-view-scroll"
+        class="paged-view-scroll reading-scroller"
         :class="{ 'paper-white': paper === 'white', 'flat-pages': flat }"
         :style="[customPaperStyle ?? {}, { '--paged-row-lead': `${rowLead}px` }, arrangement.axis === 'horizontal' ? { direction: arrangement.isRightToLeft ? 'rtl' : 'ltr' } : {}]"
         :data-pages-number-place="settings.pagesNumberPlace"
@@ -620,7 +670,7 @@ function pageAt(rect: DOMRect): HTMLElement | null {
           <PagedViewRow
             :view="view"
             :row="index"
-            :size="rowSizes[index] ?? 0"
+            :size="index < rowSizes.length ? rowSizes.sizeAt(index) : 0"
             :cross-size="crossSize"
             :horizontal="arrangement.axis === 'horizontal'"
             :version="rowsVersion"

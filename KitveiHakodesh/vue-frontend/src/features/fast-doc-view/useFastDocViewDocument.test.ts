@@ -100,6 +100,31 @@ describe('FastDocViewBlockCache', () => {
 })
 
 describe('useFastDocViewDocument', () => {
+  it('a file changed on disk is opened again, but not for the save of whoever edits the copy', async () => {
+    const { api, calls } = fakeApi(10)
+    const scope = effectScope()
+    const document = scope.run(() => useFastDocViewDocument({ api }))!
+    await document.open('C:/a.docx')
+    const opens = () => calls.filter((call) => call.op === 'open').length
+    const editor = await acquireSharedOpen(api, 'C:/a.docx', 'editor')
+    let saved = () => {}
+    editor.tellsChanges(() => new Promise<void>((resolve) => { saved = resolve }))
+    const told = document.fileChangedOnDisk('doc1')      // the save wrote the file; its new id is not here yet
+    await flush()
+    editor.replace({ ...editor.summary, documentId: 'saved' })
+    saved()
+    await told
+    expect(opens()).toBe(1)
+    expect(document.summary.value?.documentId).toBe('saved')
+
+    editor.tellsChanges(() => Promise.resolve())
+    await document.fileChangedOnDisk('saved')
+    expect(opens()).toBe(2)
+    expect(document.summary.value?.documentId).toBe('doc2')
+    await editor.release()
+    scope.stop()
+  })
+
   it('cancels a running open in the service when another file opens or the page goes away', async () => {
     const { api } = fakeApi(100)
     const opens: { path: string; openId: string; resolve: () => void }[] = []
@@ -180,27 +205,29 @@ describe('useFastDocViewDocument', () => {
     const holder = await acquireSharedOpen(api, 'C:/changed.docx', 'holder')
     const told: unknown[] = []
     document.onSpliced((first, _oldLast, _newLast, _own, textChangeIn) => { told.push(textChangeIn!(first), textChangeIn!(first + 1)) })
-    const textChange = { offset: 0, length: 0, text: 'x' }
-    holder.noteContentChanged({ kind: 'blocks', version: 1, first: 4, oldLast: 4, newLast: 4, textChange })
+    const textChanges = [{ offset: 0, length: 0, text: 'x' }]
+    holder.noteContentChanged({ kind: 'blocks', version: 1, first: 4, oldLast: 4, newLast: 4, textChanges })
     holder.noteContentChanged({ kind: 'blocks', version: 2, first: 4, oldLast: 9, newLast: 9, changedBlocks: [5, 6] })
     holder.noteContentChanged({ kind: 'blocks', version: 3, first: 4, oldLast: 5, newLast: 5 })
-    expect(told).toEqual([textChange, textChange, 'none', null, null, null])
+    expect(told).toEqual([textChanges, textChanges, 'none', null, null, null])
     await holder.release()
     scope.stop()
   })
 
   for (const total of [1_000, 50_000])
     for (const isTypedHere of [true, false])
-      it(`a letter that changes the numbers after it: the blocks shown are read again, not the ${total} (typed ${isTypedHere ? 'here' : 'in another view'})`, async () => {
-        const { api, calls, file } = fakeApi(total)
+      it(`a letter that changes the numbers after it: the list's items shown are read again in one request, no other block, of ${total} (typed ${isTypedHere ? 'here' : 'in another view'})`, async () => {
+        const { api: plain, calls, file } = fakeApi(total)
+        // every third paragraph is an item of list 1
+        const api: FastDocViewApi = { ...plain, blocks: async (id, first, count) => { const reply = await plain.blocks(id, first, count); return { ...reply, blocks: reply.blocks.map((one) => one.index % 3 === 0 ? { ...one, list: 1, levels: 1 } : one) } } }
         const scope = effectScope()
         const document = scope.run(() => useFastDocViewDocument({ api, isBlockHeld: (index) => isTypedHere && index === 4 }))!
         await document.open(`C:/numbers-${total}-${isTypedHere}.docx`)
         await document.ensureBlocks(0, 40)
-        await flush()
+        await vi.waitFor(() => expect(document.asksUnderWay()).toBe(0))
         const holder = await acquireSharedOpen(api, `C:/numbers-${total}-${isTypedHere}.docx`, 'holder')      // the notebook: it edits
         const heard: unknown[][] = []
-        document.onBlocksChanged((...change) => heard.push(change.slice(0, 5)))
+        document.onBlocksChanged((first, oldLast, newLast, typedHere, refetchOnly, _changed, reach) => heard.push([first, oldLast, newLast, typedHere, refetchOnly, reach]))
         const origin = isTypedHere ? document.origin : undefined
         /** The blocks read when the rows ask for their window again. */
         const readBy = async (change: object) => {
@@ -210,23 +237,24 @@ describe('useFastDocViewDocument', () => {
           holder.noteContentChanged({ kind: 'blocks', version: ++file.version, first: 4, oldLast: 4, newLast: 4, outlineKept: true, origin, ...change })
           const asksAgain = document.refetchVersion.value !== version
           if (asksAgain) await document.ensureBlocks(0, 40)
-          await flush()
-          return { asksAgain, blocks: calls.filter((call) => call.op === 'blocks').reduce((sum, call) => sum + (call.args[2] as number), 0) }
+          await vi.waitFor(() => expect(document.asksUnderWay()).toBe(0))          // had at once by its old drawings: read behind them
+          return { asksAgain, asked: calls.filter((call) => call.op === 'blocks' && (call.args[1] as number) < 40).map((call) => call.args.slice(1)) }
         }
-        const ordinary = await readBy({})
-        if (isTypedHere) expect(ordinary).toEqual({ asksAgain: false, blocks: 0 })
-        expect(heard).toEqual([[4, 4, 4, isTypedHere, false]])
-        const renumbered = await readBy({ renumbersFrom: 5 })
-        expect(renumbered.asksAgain).toBe(true)
-        expect(renumbered.blocks).toBeGreaterThanOrEqual(35)       // the 35 shown after the letter
-        expect(renumbered.blocks).toBeLessThanOrEqual(140)         // and at most the read-ahead, whatever the document's length
-        expect(heard).toEqual([[4, 4, 4, isTypedHere, false], [5, total - 1, total - 1, false, true]])
+        const numbers = (first: number, end: number, levels = 1) => ({ renumbered: [{ list: 1, levels, first, end }] })
+        const own = isTypedHere ? [] : [[4, 1]]          // the typed block as the browser drew it, or read
+        expect(await readBy({})).toEqual({ asksAgain: !isTypedHere, asked: own })
+        expect(heard).toEqual([[4, 4, 4, isTypedHere, false, {}]])
+        // items 6 to 39 are shown: one request, whatever the document's length
+        const reach = numbers(5, total)
+        expect(await readBy({ reach })).toEqual({ asksAgain: true, asked: isTypedHere ? [[6, 34]] : [[4, 36]] })
+        expect(heard).toEqual([[4, 4, 4, isTypedHere, false, reach]])
+        // the list ends at 10; a level no label shows; another list
+        expect(await readBy({ reach: numbers(5, 10) })).toEqual({ asksAgain: true, asked: isTypedHere ? [[6, 4]] : [[4, 6]] })
+        expect(await readBy({ reach: numbers(5, total, 2) })).toEqual({ asksAgain: !isTypedHere, asked: own })
+        expect(await readBy({ reach: { renumbered: [{ list: 2, levels: 1, first: 5, end: total }] } })).toEqual({ asksAgain: !isTypedHere, asked: own })
         // a range of as many paragraphs, drawn here or not
-        await readBy({ oldLast: 5, newLast: 5, renumbersFrom: 6 })
-        expect(heard).toEqual([[4, 5, 5, false, false], [6, total - 1, total - 1, false, true]])
-        // the last block: nothing after it
-        await readBy({ first: total - 1, oldLast: total - 1, newLast: total - 1, renumbersFrom: total })
-        expect(heard).toHaveLength(1)
+        await readBy({ oldLast: 5, newLast: 5, reach: numbers(6, total) })
+        expect(heard).toEqual([[4, 5, 5, false, false, numbers(6, total)]])
         await holder.release()
         scope.stop()
       })

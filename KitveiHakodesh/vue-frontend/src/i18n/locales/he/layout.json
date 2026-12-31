@@ -47,12 +47,14 @@
     "update": {
       "ready": "גרסה {version} זמינה – לחץ להתקנה",
       "downloading": "מוריד עדכון {version}... {percent}%",
-      "installing": "מתקין את העדכון...",
+      "checking": "בודק אם יש גרסה חדשה עוד יותר...",
+      "opening": "פותח את המתקין...",
+      "withoutWaitingHint": "לחץ להתקנת גרסה {version} שכבר הורדה, בלי לחכות.",
       "failed": "ההתקנה לא הופעלה — לחץ לנסות שוב",
       "installHint": "לחץ להתקנה. ההתקנה תסגור את וורד ואת התוכנה.",
       "retryHint": "לחץ לנסות להפעיל את ההתקנה שוב."
     },
-    "globe": {
+    "websites": {
       "label": "אתרים ותוספים",
       "description": "אתרי ספרי קודש מוכרים ותוספי אוצריא, בתוך התוכנה"
     },
@@ -91,13 +93,13 @@
   "holdHint": "לחיצה ממושכת מציגה את רשימת ההיסטוריה",
   "back": "חזור (Alt+חץ ימני)",
   "forward": "קדימה (Alt+חץ שמאלי)",
-  "barTitleHint": "לחץ לניווט מהיר ולמקומות אחרונים (Ctrl+E)",
+  "barTitleHint": "לחץ לניווט מהיר ולמקומות אחרונים (Ctrl+L)",
   "hideToolbar": "הסתר סרגל כלים",
   "showToolbar": "הצג סרגל כלים",
   "menu": "תפריט (Ctrl+M)",
   "findInText": "חיפוש בטקסט (Ctrl+F)",
   "ocrSelect": "בחירת טקסט באזור (OCR)",
-  "home": "בית (Ctrl+G)",
+  "home": "בית (Alt+Home)",
   "htmlTheme": "החל ערכת נושא על דפי HTML",
   "widgets": {
     "title": "ווידג'טים וכלים",
@@ -176,6 +178,7 @@
     "newTab": "לשונית חדשה",
     "closeTab": "סגור לשונית זו",
     "openTabs": "לשוניות פתוחות",
+    "singleTabMode": "מעבר ללשונית אחת",
     "closeOthers": "סגור את כל הלשוניות האחרות",
     "pinTab": "נעץ לשונית",
     "unpinTab": "בטל נעיצת לשונית",

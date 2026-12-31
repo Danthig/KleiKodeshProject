@@ -205,7 +205,7 @@ describe('fastDocViewSharedOpens', () => {
     expect(await typedAndSaved(false, 'saved-2')).toEqual([1, 1])
   })
 
-  it('a block fetch pending across an Enter: the blocks before it are kept, those after are moved with it and read again', async () => {
+  it('a block fetch pending across an Enter: the blocks before it are kept, those after are moved with it, and only the list item after it is read again', async () => {
     const { api, opened } = fakeApi()
     const pending: ((version: number) => void)[] = []
     const fullApi = {
@@ -214,7 +214,7 @@ describe('fastDocViewSharedOpens', () => {
       headings: async () => [],
       weights: async () => new Int32Array(10),
       blocks: (_id: string, first: number, count: number) => new Promise((resolve) => pending.push((version) =>
-        resolve({ version, blockCount: 10 + version, blocks: Array.from({ length: count }, (_, i) => ({ index: first + i, kind: 'paragraph', html: `v${version} ${first + i}`, notes: [] })) }))),
+        resolve({ version, blockCount: 10 + version, blocks: Array.from({ length: count }, (_, i) => ({ index: first + i, kind: 'paragraph', html: `v${version} ${first + i}`, notes: [], list: first + i === 2 ? 1 : null, levels: 1 })) }))),
     } as unknown as FastDocViewApi
     const scope = effectScope()
     const view = scope.run(() => useFastDocViewDocument({ api: fullApi }))!
@@ -222,15 +222,15 @@ describe('fastDocViewSharedOpens', () => {
     const editor = await acquireSharedOpen(fullApi, 'C:/x.docx', 'editor')
     const read = view.ensureBlocks(0, 4).catch((error: unknown) => error)
     await flush()
-    editor.noteContentChanged({ kind: 'blocks', version: 1, first: 1, oldLast: 1, newLast: 2 })    // an Enter in block 1
+    editor.noteContentChanged({ kind: 'blocks', version: 1, first: 1, oldLast: 1, newLast: 2, reach: { renumbered: [{ list: 1, levels: 1, first: 3, end: 11 }] } })    // an Enter in block 1
     pending.shift()!(0)          // read before it
     await flush()
     expect([0, 1, 2, 3, 4].map((index) => view.blockAt(index)?.html)).toEqual(['v0 0', undefined, undefined, 'v0 2', 'v0 3'])
-    expect([0, 3, 4].map((index) => view.isBlockFresh(index))).toEqual([true, false, false])          // a list number may have changed
+    expect([0, 3, 4].map((index) => view.isBlockFresh(index))).toEqual([true, false, true])          // the item's number changed
     expect(view.blockCount.value).toBe(11)
     pending.splice(0).forEach((resolve) => resolve(1))
     await read
-    expect([1, 2, 3].map((index) => view.blockAt(index)?.html)).toEqual(['v1 1', 'v1 2', 'v1 3'])
+    expect([1, 2, 3, 4].map((index) => view.blockAt(index)?.html)).toEqual(['v1 1', 'v1 2', 'v1 3', 'v0 3'])
     scope.stop()
     await editor.release()
   })
@@ -268,6 +268,34 @@ describe('fastDocViewSharedOpens', () => {
     expect(view.blockAt(5)?.html).toBe('b')          // the view's own drawing kept
     scope.stop()
     await editor.release()
+  })
+
+  it('editing: an own drawn edit, one taken back and blocks read again say that no table cell came or went (a find in selected cells stays on them)', async () => {
+    const { api } = fakeApi()
+    const fullApi = {
+      ...api,
+      open: async () => summaryOf('doc', { isIndexComplete: true }),
+      headings: async () => [],
+      weights: async () => new Int32Array(10),
+      blocks: async (_id: string, first: number, count: number) =>
+        ({ version: 0, blockCount: 10, blocks: Array.from({ length: count }, (_, i) => ({ index: first + i, kind: 'paragraph', html: `b ${first + i}`, notes: [] })) }),
+    } as unknown as FastDocViewApi
+    const scope = effectScope()
+    const view = scope.run(() => useFastDocViewDocument({ api: fullApi }))!
+    await view.open('C:/x.docx')
+    await view.ensureBlocks(0, 10)
+    const told: unknown[] = []
+    view.onBlocksChanged((first, oldLast, newLast, _typed, refetchOnly, _changed, _reach, _isDrawnHere, cells) => { if (!refetchOnly) told.push([first, oldLast, newLast, cells]) })
+    const none = { added: 0, removed: 0 }
+    view.drawLocally(4, 4, [{ kind: 'paragraph', html: 'a' }, { kind: 'paragraph', html: 'b' }])
+    expect(told.splice(0)).toEqual([[4, 4, 5, none]])
+    view.takeBackDrawn(4, 4, 5, {})
+    expect(view.blockCount.value).toBe(10)
+    expect(told.length).toBeGreaterThan(0)
+    expect(told.splice(0).map((one) => (one as unknown[])[3])).toSatisfy((cells: unknown[]) => cells.every((one) => JSON.stringify(one) === JSON.stringify(none)))
+    view.refetchBlocks([2, 3])
+    expect(told).toEqual([[2, 3, 3, none]])
+    scope.stop()
   })
 
   describe('a view\'s own drawn edit that comes back as the whole content', () => {
@@ -333,10 +361,10 @@ describe('fastDocViewSharedOpens', () => {
   it('the cache splice renumbers the blocks after an edit and keeps the changed ones shown', () => {
     const cache = new FastDocViewBlockCache<{ index: number; html: string }>(100)
     cache.store([0, 1, 2, 3, 4].map((index) => ({ index, html: `b${index}` })), [0, 5])
-    cache.splice(1, 1, 2, (block, index) => ({ ...block, index }))     // an Enter in block 1
+    cache.splice(1, 1, 2)     // an Enter in block 1
     expect([0, 1, 2, 3, 4, 5].map((index) => cache.get(index)?.html)).toEqual(['b0', 'b1', undefined, 'b2', 'b3', 'b4'])
     expect(cache.isFresh(1)).toBe(false)
-    cache.splice(0, 3, 0, (block, index) => ({ ...block, index }))     // a delete over blocks 0-3
+    cache.splice(0, 3, 0)     // a delete over blocks 0-3
     expect([0, 1, 2, 3].map((index) => cache.get(index)?.html)).toEqual(['b0', 'b3', 'b4', undefined])
   })
 

@@ -16,10 +16,13 @@ import {
 import type { CommentarySyncMode } from '../useBookViewScrollSync'
 import type { CommentaryGroup } from './useCommentary'
 import PaneWindowGlyph from '@/components/PaneWindowGlyph.vue'
+import IconListItems from '@/components/IconListItems.vue'
 import ContextMenu, { type ContextMenuItem } from '@/components/ContextMenu.vue'
 import { useHostElementSize } from '@/composables/useHostResizeObserver'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { useI18n } from 'vue-i18n'
+import { useEventListener } from '@vueuse/core'
+import { useShortcutsStore } from '@/shortcuts/shortcutsStore'
 
 const { t } = useI18n()
 
@@ -37,6 +40,8 @@ const props = defineProps<{
   followsBook?: boolean
   /** How the panel follows the book's scroll. */
   syncMode: CommentarySyncMode
+  /** The panel shows one commentary as a whole book (not every commentator's words on the line). */
+  single?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +49,7 @@ const emit = defineEmits<{
   'toggle-search': []
   'toggle-detached': []
   'toggle-follows-book': []
+  'toggle-single': []
   close: []
   'set-sync-mode': [mode: CommentarySyncMode]
   /** Previous/next section of the commentator shown in the picker (same as its own header's buttons). */
@@ -69,9 +75,9 @@ const contentWidth = computed(() => {
   return el.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0)
 })
 // The three at the left edge (close, pop-out, search) go first, then the rest.
-type OverflowKey = 'close' | 'detach' | 'search' | 'follow' | 'sync' | 'groups'
-const COLLAPSE_ORDER: OverflowKey[] = ['close', 'detach', 'search', 'follow', 'sync', 'groups']
-const ITEM_WIDTH: Record<OverflowKey, number> = { close: 26, detach: 26, search: 26, follow: 26, sync: 26, groups: 52 }
+type OverflowKey = 'close' | 'detach' | 'search' | 'follow' | 'sync' | 'single' | 'groups'
+const COLLAPSE_ORDER: OverflowKey[] = ['close', 'detach', 'search', 'follow', 'sync', 'single', 'groups']
+const ITEM_WIDTH: Record<OverflowKey, number> = { close: 26, detach: 26, search: 26, follow: 26, sync: 26, single: 26, groups: 52 }
 // The commentator list keeps up to 160px before any button gives way: its name matters more than them.
 // A short name needs less: reserve only its real width, so buttons do not collapse beside empty room.
 const LIST_RESERVE = 160
@@ -122,6 +128,7 @@ const moreItems = computed<ContextMenuItem[]>(() => {
     { icon: IconChevronUp20Regular, label: t('bookView.commentary.prevCommentary'), disabled: !hasPrevious.value, action: () => navigateToGroup(props.activeIndex - 1) },
     { icon: IconChevronDown20Regular, label: t('bookView.commentary.nextCommentary'), disabled: !hasNext.value, action: () => navigateToGroup(props.activeIndex + 1) },
   ])
+  if (collapsed.has('single')) group([{ type: 'checkbox', label: t('bookView.commentary.single'), checked: !!props.single, onChange: () => { moreMenu.value?.hide(); emit('toggle-single') } }])
   if (collapsed.has('follow')) group([{ icon: props.followsBook ? IconLink20Regular : IconLinkDismiss20Regular, label: props.followsBook ? t('bookView.commentary.followBookStop') : t('bookView.commentary.followBookStart'), action: () => emit('toggle-follows-book') }])
   if (collapsed.has('sync')) group([{ type: 'submenu', icon: syncIcon.value, label: t('bookView.commentary.sync'), items: syncMenuItems.value }])
   if (collapsed.has('search')) group([{ icon: IconSearch20Regular, label: t('bookView.toolbar.search'), action: () => emit('toggle-search') }])
@@ -166,11 +173,30 @@ const hasPrevious = computed(() => props.activeIndex > 0)
 const hasNext = computed(
   () => props.activeIndex !== -1 && props.activeIndex < props.groups.length - 1,
 )
+
+// ── The same two from the keyboard, while the focus is in this panel ─────────
+const shortcuts = useShortcutsStore()
+useEventListener(hostWindow, 'keydown', (event: KeyboardEvent) => {
+  // Taken already: Alt+Down in the commentator picker opens its list.
+  if (event.defaultPrevented) return
+  if (!navEl.value?.closest('[data-commentary-slot]')?.contains(event.target as Node | null)) return
+  const action = shortcuts.which(event, ['book.nextCommentary', 'book.previousCommentary'] as const)
+  if (!action) return
+  event.preventDefault()
+  if (action === 'book.nextCommentary') {
+    if (hasNext.value) navigateToGroup(props.activeIndex + 1)
+  } else if (hasPrevious.value) navigateToGroup(props.activeIndex - 1)
+})
+/** A button's tooltip: its name, and its keys when it has any. */
+function titleWithKeys(label: string, id: string): string {
+  const keys = shortcuts.textFor(id)
+  return keys ? `${label} (${keys})` : label
+}
 </script>
 
 <template>
   <!-- Always RTL, even in English UI: it sits over Hebrew text. Right to left: filter,
-       previous/next commentator | commentator list | sync, follow, search, more, pop-out, close (far left). -->
+       previous/next commentator | commentator list | single, sync, follow, search, more, pop-out, close (far left). -->
   <div ref="navEl" class="nav" dir="rtl">
     <button
       ref="filterBtnRef"
@@ -185,7 +211,7 @@ const hasNext = computed(
     <button
       class="btn c-pointer hover-bg"
       :disabled="!hasPrevious"
-      :title="$t('bookView.commentary.prevCommentary')"
+      :title="titleWithKeys($t('bookView.commentary.prevCommentary'), 'book.previousCommentary')"
       @click="navigateToGroup(activeIndex - 1)"
     >
       <IconChevronUp20Regular />
@@ -193,14 +219,26 @@ const hasNext = computed(
     <button
       class="btn c-pointer hover-bg"
       :disabled="!hasNext"
-      :title="$t('bookView.commentary.nextCommentary')"
+      :title="titleWithKeys($t('bookView.commentary.nextCommentary'), 'book.nextCommentary')"
       @click="navigateToGroup(activeIndex + 1)"
     >
       <IconChevronDown20Regular />
     </button>
     </template>
     <!-- The commentator picker: shows the current one; type to sort this line's commentators. -->
-    <CommentaryPicker ref="pickerRef" class="commentator-picker" :groups="groups" :active-index="activeIndex" :load-names="ensureGroupDetails" @pick="navigateToGroup" />
+    <CommentaryPicker ref="pickerRef" class="commentator-picker" :groups="groups" :active-index="activeIndex" :load-names="ensureGroupDetails" :shows-current="single" @pick="navigateToGroup" />
+    <!-- One commentary as a whole book, or every commentator on the line. -->
+    <button
+      v-if="!collapsedKeys.has('single')"
+      class="btn c-pointer hover-bg"
+      :class="{ active: single }"
+      data-testid="commentary-single"
+      :title="single ? $t('bookView.commentary.singleOff') : $t('bookView.commentary.singleOn')"
+      :aria-pressed="!!single"
+      @click.stop="emit('toggle-single')"
+    >
+      <IconListItems :single="single" />
+    </button>
     <button
       v-if="!collapsedKeys.has('sync')"
       ref="syncBtnRef"

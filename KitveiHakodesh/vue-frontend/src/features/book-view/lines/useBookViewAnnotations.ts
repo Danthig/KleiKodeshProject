@@ -1,3 +1,5 @@
+import { selectedTextWithoutSeifLabels } from './seifLabel'
+import { strippedOffsetOfPoint } from '@/utils/lineTextOffsets'
 import { oneCopyPerLine, rangeInOneCopy } from './splitLineCopies'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 /**
@@ -112,27 +114,14 @@ export function useBookViewAnnotations(
 
       const strippedText = (lineElement.textContent ?? '').replace(/[\u0591-\u05C7]/g, '')
 
-      // Any DOM position, not just a text node inside this line: a drag across lines
-      // often ends on a row wrapper or an element boundary. A position before the
-      // line counts as 0, one after it as the line's full length.
-      function countStrippedOffset(node: Node, offsetInNode: number): number {
-        const ownerDocument = lineElement.ownerDocument
-        const lineRange = ownerDocument.createRange()
-        lineRange.selectNodeContents(lineElement)
-        if (lineRange.comparePoint(node, offsetInNode) < 0) return 0
-        if (lineRange.comparePoint(node, offsetInNode) > 0) return strippedText.length
-        lineRange.setEnd(node, offsetInNode)
-        return lineRange.toString().replace(/[\u0591-\u05C7]/g, '').length
-      }
-
       const isFirstLine = i === 0
       const isLastLine = i === intersected.length - 1
 
       let startOffset = 0
       let endOffset = strippedText.length
 
-      if (isFirstLine) startOffset = countStrippedOffset(range.startContainer, range.startOffset)
-      if (isLastLine) endOffset = countStrippedOffset(range.endContainer, range.endOffset)
+      if (isFirstLine) startOffset = strippedOffsetOfPoint(lineElement, range.startContainer, range.startOffset)
+      if (isLastLine) endOffset = strippedOffsetOfPoint(lineElement, range.endContainer, range.endOffset)
 
       // Never past the line's own text: the line element can hold more than its text (rendered
       // extras after it), and a selection ending at the element's end would reach into them - a
@@ -225,7 +214,7 @@ export function useBookViewAnnotations(
     const selection = extractSelectionOnLine()
     if (!selection || selection.lines.length === 0) return
     const firstLine = selection.lines[0]!
-    const rawQuote = hostWindow.getSelection()?.toString() ?? ''
+    const rawQuote = selectedTextWithoutSeifLabels(hostWindow.getSelection())
     const quote = rawQuote.replace(/[\u0591-\u05C7]/g, '').trim()
     // The toolbar's tool: the selection was only the note's range - cleared now (read above), and
     // not put back after the save, so the selection menu does not come up over the editor.

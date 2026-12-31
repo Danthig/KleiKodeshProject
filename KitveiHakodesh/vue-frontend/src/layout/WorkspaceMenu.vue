@@ -10,6 +10,7 @@ import {
 } from '@iconify-prerendered/vue-fluent'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import type { Workspace } from '@/stores/workspaceStore'
+import { reloadAfterDelete, switchWorkspaceAndReload } from '@/stores/switchWorkspaceAndReload'
 
 const hostWindow = useHostWindow()
 
@@ -290,23 +291,19 @@ async function switchTo(id: string) {
     emit('close')
     return
   }
-  await wsStore.switchWorkspace(id)
-  // The whole page, on purpose (not this window): every window's tabs belong to the workspace, and the
-  // page host closes and reopens its windows across a reload (PageReloading).
-  window.location.reload()
+  await switchWorkspaceAndReload(id)
 }
 
 async function confirmDelete(id: string) {
   // Captured BEFORE the delete: deleteWorkspace reassigns activeId, so asking afterwards
   // always answers "not the one we deleted" and the reload never ran - leaving the deleted
-  // workspace's live tabs in memory under the surviving workspace's id, which persistTabs
-  // then wrote straight over that workspace's saved tab list.
+  // workspace's tabs on screen, saved nowhere.
   const wasActive = wsStore.activeId === id
   await wsStore.deleteWorkspace(id)
   confirmDeleteId.value = null
   // If we deleted the active workspace, the store already switched - reload
   if (!wasActive) return
-  window.location.reload()
+  await reloadAfterDelete()
 }
 
 function startConfirmDelete(id: string) {

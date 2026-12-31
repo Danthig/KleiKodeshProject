@@ -2,7 +2,7 @@ import { WIDGET_ITEMS } from '@/features/widgets/widgetItems'
 import { useTabStore } from '@/stores/tabStore'
 import { useWidgetWindowStore, type WidgetId } from '@/features/widgets/widgetWindowStore'
 import { useShortcutsStore } from '@/shortcuts/shortcutsStore'
-import { SHORTCUTS_BY_ID } from '@/shortcuts/shortcutRegistry'
+import { isTextEditingKey } from './textEditingKey'
 import { computed, onScopeDispose, type ComputedRef, type Ref } from 'vue'
 import { hasHostBridge } from '@/webview-host/seforimDb'
 import { onWebviewEvent } from '@/webview-host/seforimDb'
@@ -14,7 +14,8 @@ import { useBookViewStore } from '@/stores/bookViewStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useThemeStore } from '@/theme/themeStore'
 import { toggleFullscreen, hasNativeChromeTabs } from '@/webview-host/bridge'
-import { toggleTabList } from './tabListSwitcher'
+import { hasTabStrip } from '@/webview-host/tabMode'
+import { closeTabList, toggleTabList } from './tabListSwitcher'
 import { toggleReadingMode, toggleScrollbarsHidden } from '@/composables/useUiChromeVisibility'
 import { showToast } from '@/composables/useToast'
 import { t } from '@/i18n'
@@ -44,7 +45,7 @@ export function useAppTitleBarShortcuts(options: {
   pane: Pane
   /** Ctrl+H toggles this. Shared ref from `useUiChromeVisibility`. */
   titleBarVisible: Ref<boolean>
-  /** Ctrl+E. Owned by the component because the
+  /** Ctrl+L / Ctrl+E. Owned by the component because the
    *  address bar's visibility drives its template. */
   toggleAddressBar: () => void
   /** Ctrl+M. Owned by the component for the same reason. */
@@ -122,16 +123,13 @@ export function useAppTitleBarShortcuts(options: {
 
   const PANE_IDS = [
     'go.settings', 'nav.workspaces', 'nav.back', 'nav.forward', 'pages.close', 'pages.closeAll',
-    'tabs.close', 'tabs.closeAll', 'tabs.new', 'tabs.list', 'tabs.reopenClosed', 'tabs.next', 'tabs.previous', 'view.toolbar', 'nav.addressBar', 'nav.home',
+    'tabs.close', 'tabs.closeAll', 'tabs.new', 'tabs.mode', 'tabs.list', 'tabs.reopenClosed', 'tabs.next', 'tabs.previous', 'tabs.moveNext', 'tabs.movePrevious', 'windows.new', 'view.toolbar', 'nav.addressBar', 'nav.home',
     'view.appBar', 'view.splitView', 'view.theme', 'nav.mainMenu', 'nav.sidebar', ...Object.keys(QUICK_NAV),
   ] as const
-  const BOOK_IDS = ['book.commentaryBottom', 'book.commentaryRight', 'book.commentaryLeft', 'book.toc', 'book.searchPanel', 'book.markers'] as const
-  const DOC_IDS = ['doc.notes', 'doc.toc', 'doc.searchPanel'] as const
-  /** Reader keys this handler answers; while another view is active they are still swallowed. */
-  const READER_IDS: readonly string[] = [...BOOK_IDS, ...DOC_IDS]
-  /** The notebook find's keys that act only while its bar shows (FastDocViewPage). */
-  const FIND_BAR_KEYS: readonly string[] = ['doc.find.previous', 'doc.find.matchCase', 'doc.find.wholeWord', 'doc.find.regex',
-    'doc.find.preserveCase', 'doc.find.replaceOne', 'doc.find.replaceAll']
+  const BOOK_IDS = ['book.commentaryBottom', 'book.commentaryRight', 'book.commentaryLeft', 'book.toc', 'book.searchPanel', 'book.markers', 'book.findNext', 'book.findPrevious'] as const
+  const DOC_IDS = ['doc.notes', 'doc.toc', 'doc.searchPanel', 'doc.findNext', 'doc.findPrevious'] as const
+  /** Reader keys; while another view is active they are still swallowed. */
+  const READER_IDS: readonly string[] = [...BOOK_IDS, ...DOC_IDS, 'book.bookmark', 'book.cleanText', 'doc.cleanText'] // (the last three: the reader's own listeners)
   const APP_IDS = [
     ...WIDGET_ITEMS.map((w) => `widget.${w.id}`),
     'view.fullscreen', 'view.scrollbars', 'view.readingMode', 'view.keepScreenOn',
@@ -150,11 +148,11 @@ export function useAppTitleBarShortcuts(options: {
     // Settings is recording a new combination (it takes the key itself).
     if (shortcuts.capturing) return false
 
-    // Ctrl+Tab / Ctrl+Shift+Tab - fixed. Desktop app: next / previous tab in strip order,
-    // wrapping, like Chromium. Everywhere else there is exactly one tab by construction,
+    // Ctrl+Tab / Ctrl+Shift+Tab - fixed. With a tab strip: next / previous tab in strip order,
+    // wrapping, like Chromium. In single tab mode there is one tab,
     // so the same keys walk the tab's own history instead.
     if (e.ctrlKey && !e.altKey && e.code === 'Tab') {
-      if (hasNativeChromeTabs) stepTab(e.shiftKey ? -1 : 1)
+      if (hasTabStrip()) stepTab(e.shiftKey ? -1 : 1)
       else if (!e.repeat && e.shiftKey) pane.goForward()
       else if (!e.repeat) pane.goBack()
       return true
@@ -173,12 +171,13 @@ export function useAppTitleBarShortcuts(options: {
         navigateInNewTab('אזור אישי')
         return true
       }
-      if (e.code === 'KeyN') return true
+      // Only the desktop app has another window to open (windows.new).
+      if (!hasNativeChromeTabs && e.code === 'KeyN') return true
     }
     // Ctrl+Shift+N (incognito window) too.
     if (e.ctrlKey && e.shiftKey && e.code === 'KeyN') return true
-    // No tab strip (Word's pane, dev): no tab rows, but Ctrl+T must still not open a browser tab.
-    if (!hasNativeChromeTabs && e.ctrlKey && !e.altKey && e.code === 'KeyT') return true
+    // Single tab mode (Word's pane, dev): no tab rows, but Ctrl+T must still not open a browser tab.
+    if (!hasTabStrip() && e.ctrlKey && !e.altKey && e.code === 'KeyT') return true
 
     const id = shortcuts.which(e, PANE_IDS)
       ?? (isBookViewActive.value ? shortcuts.which(e, BOOK_IDS) : null)
@@ -198,7 +197,6 @@ export function useAppTitleBarShortcuts(options: {
       case 'go.settings':
         navigateInNewTab('הגדרות')
         return true
-      // F8 by default: every Ctrl+letter left is one the BROWSER takes (Ctrl+Shift+W closes the window).
       case 'nav.workspaces':
         options.toggleWorkspaces()
         return true
@@ -230,17 +228,21 @@ export function useAppTitleBarShortcuts(options: {
       // Closing a tab is meaningless where there is only ever one tab - the store would just
       // replace it with a fresh home tab - so there it removes pages, like Alt+W/X.
       case 'tabs.close':
-        if (hasNativeChromeTabs) pane.closeTab(pane.activeTabId.value)
+        if (hasTabStrip()) pane.closeTab(pane.activeTabId.value)
         else pane.closeCurrentPage()
         return true
       case 'tabs.closeAll':
         // A place that owns Ctrl+X (the PDF thumbnails panel with pages selected: cut them) keeps it,
         // and a text field keeps it for Cut, should the reader have bound this to Ctrl+X.
         if (e.code === 'KeyX' && hostWindow.document.activeElement?.closest('[data-ctrlx-enabled], input, textarea, [contenteditable="true"]')) return false
-        if (hasNativeChromeTabs) pane.closeAllTabs()
+        if (hasTabStrip()) pane.closeAllTabs()
         else pane.closeAllPages()
         return true
-      // Only the desktop app has somewhere to put a new tab (the registry lists these only there).
+      case 'tabs.mode':
+        closeTabList(appWindowKey)
+        if (!e.repeat) settingsStore.tabsEnabled = !settingsStore.tabsEnabled
+        return true
+      // Only with a tab strip is there somewhere to put a new tab (the registry lists these only there).
       case 'tabs.new':
         pane.openNewTab()
         return true
@@ -255,6 +257,15 @@ export function useAppTitleBarShortcuts(options: {
       case 'tabs.previous':
         stepTab(id === 'tabs.next' ? 1 : -1)
         return true
+      case 'tabs.moveNext':
+      case 'tabs.movePrevious': {
+        const at = tabStore.tabsIn(appWindowKey).findIndex((tab) => tab.id === pane.activeTabId.value)
+        if (at >= 0) tabStore.reorderTab(pane.activeTabId.value, at + (id === 'tabs.moveNext' ? 1 : -1))
+        return true
+      }
+      case 'windows.new':
+        if (!e.repeat) tabStore.openNewWindow()
+        return true
       case 'view.toolbar':
         // A field that owns Ctrl+B (the PDF outline's "add entry" while editable) keeps it.
         if (e.code === 'KeyB' && hostWindow.document.activeElement?.closest('[data-ctrlb-enabled]')) return false
@@ -268,6 +279,8 @@ export function useAppTitleBarShortcuts(options: {
         options.toggleAddressBar()
         return true
       case 'nav.home':
+        // Alt+Home: list navigation takes Home without looking at Alt (as nav.back above).
+        e.stopPropagation()
         // In the second pane: that pane goes home (the tab's own Home would switch tabs).
         if (keyTabId.value !== pane.activeTabId.value) tabStore.updateTab(keyTabId.value, { route: '/', title: t('stores.tabTitle.home') })
         else pane.goHome()
@@ -303,6 +316,12 @@ export function useAppTitleBarShortcuts(options: {
       case 'book.searchPanel':
         bookViewStore.toggleSearchPanel()
         return true
+      case 'book.findNext':
+        bookViewStore.findAgain('forward')
+        return true
+      case 'book.findPrevious':
+        bookViewStore.findAgain('backward')
+        return true
       // The current book's word-link marker signs (all visible -> hide all; otherwise show all).
       case 'book.markers':
         if (activeTab.value?.bookId != null) void settingsStore.toggleWordLinkMarkersForBook(activeTab.value.bookId)
@@ -317,6 +336,12 @@ export function useAppTitleBarShortcuts(options: {
       case 'doc.searchPanel':
         sendFastDocViewCommand('toggleSearchPanel')
         return true
+      case 'doc.findNext':
+        sendFastDocViewCommand('findNext')
+        return true
+      case 'doc.findPrevious':
+        sendFastDocViewCommand('findPrevious')
+        return true
       default:
         return false
     }
@@ -326,7 +351,7 @@ export function useAppTitleBarShortcuts(options: {
   function handleAppWide(e: KeyboardEvent): boolean {
     if (shortcuts.capturing) return false
     // Ctrl+1..8: that tab of this window, Ctrl+9: the last (fixed, tabs.goTo). Also while typing in a field.
-    if (hasNativeChromeTabs && e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
+    if (hasTabStrip() && e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
       const list = useTabStore().tabsIn(appWindowKey)
       const n = Number(e.code.slice(5))
       const tab = n === 9 ? list[list.length - 1] : list[n - 1]
@@ -366,27 +391,9 @@ export function useAppTitleBarShortcuts(options: {
     return shortcuts.isOrphanedDefault(e)
   }
 
-  /**
-   * A text-editing key (bold, headings...) typed in an edited document (FastDocView editing), or a find key anywhere in its
-   * page while its find bar shows: the page's own handler takes it. The find's toggles (Alt+W...) are the app's while no bar shows.
-   */
-  function isTextEditingKey(e: KeyboardEvent): boolean {
-    const target = e.target as Element | null
-    if (shortcuts.capturing || !target?.closest) return false
-    const isInText = !!target.closest('.fast-doc-view-scroller[contenteditable="true"]')
-    const isFindShown = !!target.closest('.fast-doc-view')?.querySelector('[data-doc-find-bar]')
-      || !!target.closest('[data-doc-find-shown]')      // a note's editor, drawn outside its page
-    if (!isInText && !isFindShown) return false
-    return shortcuts.idsFor(e).some((id) => {
-      if (id === 'doc.find' || id === 'doc.replace' || id.startsWith('doc.find.')) return isFindShown || (isInText && !FIND_BAR_KEYS.includes(id))
-      if (id.startsWith('doc.inlineSuggest.')) return isInText && !!target.closest('[data-inline-suggest-shown]')   // only while grey text shows
-      return isInText && SHORTCUTS_BY_ID.get(id)?.scope === 'docEditing'
-    })
-  }
-
   useEventListener(hostWindow, 'keydown',
     (e: KeyboardEvent) => {
-      if (isTextEditingKey(e)) return
+      if (!shortcuts.capturing && isTextEditingKey(e.target, shortcuts.idsFor(e))) return
       if (handlePageShortcut(e)) {
         e.preventDefault()
         return

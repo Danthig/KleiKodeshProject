@@ -5,18 +5,20 @@
 import { computed } from 'vue'
 import { showToast } from '@/composables/useToast'
 import { t } from '@/i18n'
+import { pastedTextLines } from './fastDocViewPasteText'
 import type { useFastDocViewEditor } from './useFastDocViewEditor'
 import type { NotePlace } from './fastDocViewNoteText'
 import type { FastDocViewNoteField, NoteRange } from './useFastDocViewNoteField'
 
 type Editor = ReturnType<typeof useFastDocViewEditor>
 type Target = ReturnType<Editor['captureFormatTarget']>
-type Place = { block: number; offset: number }
+type Place = { block: number; offset: number; places?: number; within?: number }
 
 /** The note paragraph a place's block stands for (a body block: negative). */
 export const noteParagraphOf = (block: number) => -1 - block
-const toPlace = (at: NotePlace): Place => ({ block: -1 - at.paragraph, offset: at.offset })
-const toNote = (at: Place): NotePlace => ({ paragraph: noteParagraphOf(at.block), offset: at.offset })
+const sidesOf = ({ places, within }: { places?: number; within?: number }) => ({ ...(places !== undefined && { places }), ...(within !== undefined && { within }) })
+const toPlace = (at: NotePlace): Place => ({ ...sidesOf(at), block: -1 - at.paragraph, offset: at.offset })
+const toNote = (at: Place): NotePlace => ({ ...sidesOf(at), paragraph: noteParagraphOf(at.block), offset: at.offset })
 
 export function withNoteTyping(editor: Editor, note: () => FastDocViewNoteField | null) {
   const refused = () => showToast(t('notebooks.cannotEditHere'))
@@ -27,9 +29,9 @@ export function withNoteTyping(editor: Editor, note: () => FastDocViewNoteField 
     const field = note()
     if (field) inNote(field, [toNote(target.places[0]), toNote(target.places[1])])
   }
-  function target(): Target {
+  function target(keepsDrawing = true): Target {
     const field = note()
-    if (!field) return editor.captureFormatTarget()
+    if (!field) return editor.captureFormatTarget(keepsDrawing)
     const [start, end] = field.selection()
     return { selected: null, places: [toPlace(start), toPlace(end)] }
   }
@@ -51,8 +53,8 @@ export function withNoteTyping(editor: Editor, note: () => FastDocViewNoteField 
       on(to, (field, range) => field.applyRunFormat(range, format), () => editor.applyRunFormat(to, format)),
     clearFormatting: (to: Target, resetParagraphs: boolean) =>
       on(to, (field, range) => field.clearFormatting(range, resetParagraphs), () => editor.clearFormatting(to, resetParagraphs)),
-    applyParagraphFormat: (to: Target, format: Parameters<Editor['applyParagraphFormat']>[1]) =>
-      on(to, (field, range) => field.applyParagraphFormat(range, typeof format === 'function' ? (start) => format(toPlace(start)) : format), () => editor.applyParagraphFormat(to, format)),
+    applyParagraphFormat: (to: Target, ...[format, drawnAs]: Parameters<Editor['applyParagraphFormat']> extends [unknown, ...infer Rest] ? Rest : never) =>
+      on(to, (field, range) => field.applyParagraphFormat(range, format), () => editor.applyParagraphFormat(to, format, drawnAs)),
     // not in a note: a style, a sort, a table, another note
     applyParagraphStyle: (...edit: Parameters<Editor['applyParagraphStyle']>) => on(edit[0], refused, () => editor.applyParagraphStyle(...edit)),
     createParagraphStyle: (...edit: Parameters<Editor['createParagraphStyle']>) => on(edit[0], refused, () => editor.createParagraphStyle(...edit)),
@@ -65,16 +67,17 @@ export function withNoteTyping(editor: Editor, note: () => FastDocViewNoteField 
     splitCell: inTextOnly(editor.splitCell),
     // no place is meant: the styles are the document's
     changeOwnStyle: (to: Target, styleId: string, styleName: string | null) => editor.changeOwnStyle(isOfNote(to) ? null : to, styleId, styleName),
-    pasteContent: async (...[lines, paragraphs, at]: Parameters<Editor['pasteContent']>): ReturnType<Editor['pasteContent']> => {
+    pasteContent: async (...[lines, paragraphs, at, tables]: Parameters<Editor['pasteContent']>): ReturnType<Editor['pasteContent']> => {
       const field = note()
-      if (at ? at.block >= 0 : !field) return editor.pasteContent(lines, paragraphs, at)
+      if (at ? at[0].block >= 0 : !field) return editor.pasteContent(lines, paragraphs, at, tables)
       if (!field) return null
-      const pasted = await field.paste(at ? [toNote(at), toNote(at)] : field.selection(), lines, paragraphs)
-      return pasted && [toPlace(pasted[0]), toPlace(pasted[1])]
+      const over = at ? [toNote(at[0]), toNote(at[1])] as const : field.selection()
+      const pasted = await field.paste(over && [...over], lines, paragraphs)
+      return pasted && over && { over: [toPlace(over[0]), toPlace(over[1])] }
     },
     pasteText: (text: string) => {
       const field = note()
-      if (field) void field.paste(field.selection(), text.replace(/\r\n?/g, '\n').split('\n'))
+      if (field) void field.paste(field.selection(), pastedTextLines(text))
       else editor.pasteText(text)
     },
     cutSelection: () => { const field = note(); if (field) field.cut(); else editor.cutSelection() },

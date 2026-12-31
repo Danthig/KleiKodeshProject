@@ -106,11 +106,17 @@ namespace KitveiHakodeshLib
         {
             WebView2 view = null;
             foreach (Control child in host.Controls) if (child is WebView2 w) { view = w; break; }
+            return await CaptureViewAsync(view, CoreWebView2CapturePreviewImageFormat.Png, timeoutMs);
+        }
+
+        /// <summary>What a view shows now, encoded; null when it is not up or the capture took longer than <paramref name="timeoutMs"/>.</summary>
+        private static async Task<byte[]> CaptureViewAsync(WebView2 view, CoreWebView2CapturePreviewImageFormat format, int timeoutMs)
+        {
             if (view?.CoreWebView2 == null || view.Width <= 0) return null;
             try
             {
                 var stream = new MemoryStream();
-                Task capture = view.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
+                Task capture = view.CoreWebView2.CapturePreviewAsync(format, stream);
                 if (await Task.WhenAny(capture, Task.Delay(timeoutMs)) != capture) return null;
                 await capture;
                 return stream.ToArray();
@@ -173,11 +179,21 @@ namespace KitveiHakodeshLib
         /// </summary>
         public event EventHandler ContentReady;
 
+        /// <summary>As <see cref="ContentReady"/>, for every load of the page: again after each reload.</summary>
+        public event EventHandler PageDrawn;
+
         /// <summary>True once <see cref="ContentReady"/> was raised.</summary>
         public bool IsContentReady { get; private set; }
 
+        // From the start of a navigation until the new page's 'appReady'.
+        private bool _pageStarting;
+
         private void OnContentReady()
         {
+            // Sent by the page that is going away (a workspace switched to right after the start): the new one
+            // has drawn nothing yet, and the places kept for its windows (PageDrawn) are still needed.
+            if (_pageStarting) return;
+            PageDrawn?.Invoke(this, EventArgs.Empty);
             if (IsContentReady) return;
             IsContentReady = true;
             ContentReady?.Invoke(this, EventArgs.Empty);

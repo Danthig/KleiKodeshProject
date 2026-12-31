@@ -71,9 +71,28 @@ internal static class UserSpaceSearchCheck
         Same("\u05D1\u05D1*", $"{Bava}. {Kamma} {Bava}", "0,3 9,3", "a pattern: each word it matches");
     }
 
+    /// <summary>The folder search's scope: a searched folder inside a skipped one is listed, a skip inside it or equal to it holds.</summary>
+    private static void CheckNestedScope()
+    {
+        string outer = Path.Combine(Path.GetTempPath(), "scope-check-" + Guid.NewGuid().ToString("N"));
+        string between = Path.Combine(outer, "x"), inner = Path.Combine(between, "i"), left = Path.Combine(inner, "no");
+        try
+        {
+            Directory.CreateDirectory(left);
+            foreach (string folder in new[] { outer, between, inner, left }) File.WriteAllText(Path.Combine(folder, "a.txt"), "a");
+            string[] Listed(string[] folders, string[] skipped, List<UserSpaceFolderTextSearchScope>? searched = null) =>
+                UserSpaceFolderTextSearch.ListFiles(folders, skipped, CancellationToken.None, searched).Select(f => Path.GetDirectoryName(f)!).Order().ToArray();
+            Check(Listed([outer, inner], [between, left]).SequenceEqual(new[] { outer, inner }.Order()), "a searched folder inside a skipped one is listed");
+            Check(Listed([outer, inner], [inner]).SequenceEqual(new[] { outer, between }.Order()), "a searched folder that is skipped itself is not");
+            Check(Listed([inner], [], [new() { Folders = [outer, inner], Skipped = [between] }]).Length == 0, "nor one searched before inside a skipped one");
+        }
+        finally { try { Directory.Delete(outer, recursive: true); } catch (DirectoryNotFoundException) { } }
+    }
+
     public static int Run()
     {
         _failures = 0;
+        CheckNestedScope();
         Console.WriteLine("== LocalFileIndex folder filter");
         FolderFilter();
         Console.WriteLine("== UserSpaceFolderCheck");
@@ -246,8 +265,9 @@ internal static class UserSpaceSearchCheck
             File.WriteAllText(Path.Combine(dir, "usn_cursor_C.bin"), "x");
             using (var index = new LocalFileIndex(dir))
             {
-                Check(index.Count() == 0 && !File.Exists(Path.Combine(dir, "usn_cursor_C.bin")),
-                    "old format: index emptied, cursors dropped");
+                // a cursor is emptied, not deleted: its name still says which letter is in the index (LocalFileIndex.RequireFullCrawl)
+                Check(index.Count() == 0 && new FileInfo(Path.Combine(dir, "usn_cursor_C.bin")) is { Exists: true, Length: 0 },
+                    "old format: index and cursors emptied");
             }
             Check(Stamp(dir) == LocalFileIndex.EnginePayload, "old format: stamp rewritten");
 
@@ -265,10 +285,10 @@ internal static class UserSpaceSearchCheck
             File.Move(siblingExclusions, Path.Combine(dir, "excluded_folders.json"));   // the legacy place
             using (var index = new LocalFileIndex(dir))
             {
-                Check(index.Count() == 0 && !File.Exists(Path.Combine(dir, "usn_cursor_C.bin"))
+                Check(index.Count() == 0 && new FileInfo(Path.Combine(dir, "usn_cursor_C.bin")) is { Exists: true, Length: 0 }
                       && !File.Exists(Path.Combine(dir, "segments_1")) && !File.Exists(Path.Combine(dir, "_0.cfs"))
                       && !File.Exists(Path.Combine(dir, "format-version.txt")),
-                    "Lucene folder: Lucene files and cursors dropped");
+                    "Lucene folder: Lucene files dropped, cursors emptied");
             }
             Check(File.Exists(Path.Combine(dir, "keep-me.txt")), "Lucene folder: other files kept");
             var exclusions = LocalFileIndexExcludedFolders.Load(dir);
@@ -458,7 +478,7 @@ internal static class UserSpaceSearchCheck
         // Synthetic catalog hit (exact book title, root 1) vs the same exact title as a file
         // (root 0): root order decides before accuracy.
         var roots = new List<UserSpaceRoot> { new(null, @"C:\Lib"), new(7, null) };
-        // Every hit arrives KEYED by its own index; the merge only compares the keys.
+        // Every file arrives KEYED by its own index; the merge only compares the keys.
         var exactTitle = new RankKeys
         {
             IsLiteral = true, MatchesTitleOrAuthor = true, TitleCovered = true, TitleDistinctWords = 1,
@@ -467,7 +487,7 @@ internal static class UserSpaceSearchCheck
         var titleAndMore = new RankKeys { IsLiteral = true, MatchesTitleOrAuthor = true, WordsMatched = 1 };
         var catalogHit = new CatalogTocHit
         {
-            BookId = 42, Level = 0, TreeOrder = 1, TocPath = "", Keys = exactTitle, CategoryAncestors = [7, 1],
+            BookId = 42, Level = 0, TreeOrder = 1, TocPath = "", CategoryAncestors = [7, 1],
         };
         var mixed = UserSpaceSearch.Rank("berachot", roots, [catalogHit],
             [new PathEntry(@"c:\lib\berachot notes.pdf", "0") { Keys = titleAndMore }, new PathEntry(@"c:\lib\berachot.pdf", "0") { Keys = exactTitle }], CancellationToken.None);

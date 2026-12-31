@@ -31,19 +31,52 @@ namespace KitveiHakodeshDesktopApp
                 ShowWaitingCalendarWindow(main);
                 return;
             }
-            foreach (string entry in AppSettingsRegistry.GetStartupWindows(main.WindowId).Split('|'))
+            List<PagePlace> places = ParseLayout(AppSettingsRegistry.GetStartupWindows(main.WindowId));
+            if (main.StartsWithWorkspace && places.Count > 1)
             {
-                if (!TryParseStartupWindow(entry, out string name, out Rectangle bounds, out bool maximized, out Rectangle snapZone)) continue;
-                if (!name.StartsWith(AppWindowName, StringComparison.Ordinal)) continue;
-                var window = new PageWindowForm(main, null) { StartPosition = FormStartPosition.Manual, Bounds = bounds };
-                if (maximized) window.WindowState = FormWindowState.Maximized;
-                ShowStartupSnapshot(window, name.Substring(AppWindowName.Length));
-                if (snapZone.IsEmpty) { ShowWaitingWindow(main, name, window); continue; }
-                ScreenDocking.Attach(window, Docking);
-                ScreenDocking.ShowSnapped(window, snapZone, bounds, () => ShowWaitingWindow(main, name, window));
+                // It may be another workspace, whose windows the page alone knows (SwapStartupLayout): one waits, and the
+                // others only come, in their places, if the page opens them - never windows that show and go again.
+                PlacesBeforeReload[main].AddRange(places.Skip(1));
+                places.RemoveRange(1, places.Count - 1);
             }
-            if (!main.WaitingWindows.Keys.Any(k => k.StartsWith(AppWindowName, StringComparison.Ordinal)))
-                ShowAnyAppWindow(main);
+            ShowWaitingAppWindows(main, places);
+            if (!main.WaitingWindows.Keys.Any(IsAppWindowName)) ShowAnyAppWindow(main);
+        }
+
+        private static bool IsAppWindowName(string name) => name.StartsWith(AppWindowName, StringComparison.Ordinal);
+
+        private static void ShowWaitingAppWindows(MainForm main, List<PagePlace> places)
+        {
+            foreach (PagePlace place in places)
+            {
+                string name = AppWindowName + place.WindowKey;
+                var window = new PageWindowForm(main, null) { StartPosition = FormStartPosition.Manual, Bounds = place.Bounds };
+                if (place.Maximized) window.WindowState = FormWindowState.Maximized;
+                if (!main.StartsWithWorkspace) ShowStartupSnapshot(window, place.WindowKey);
+                if (place.SnapZone.IsEmpty) { ShowWaitingWindow(main, name, window); continue; }
+                ScreenDocking.Attach(window, Docking);
+                ScreenDocking.ShowSnapped(window, place.SnapZone, place.Bounds, () => ShowWaitingWindow(main, name, window));
+            }
+        }
+
+        /// <summary>
+        /// The page starts in another workspace than the app was closed in (AppViewer.SwapStartupLayout), before it opens
+        /// any window: the waiting windows become those of <paramref name="next"/>. With no layout saved, one stays where it is.
+        /// </summary>
+        /// <returns>The layout the app was closed with.</returns>
+        private static string SwapStartupLayout(MainForm main, string next)
+        {
+            string closedWith = AppSettingsRegistry.GetStartupWindows(main.WindowId);
+            if (next == closedWith) return closedWith;
+            SaveStartupWindows(main, next);
+            PlacesBeforeReload[main].Clear();
+            List<PagePlace> places = ParseLayout(next);
+            var before = main.WaitingWindows.Where(w => IsAppWindowName(w.Key)).Skip(places.Count == 0 ? 1 : 0).ToList();
+            foreach (var waiting in before) main.WaitingWindows.Remove(waiting.Key);
+            // The new ones first: the app never leaves the screen.
+            try { ShowWaitingAppWindows(main, places); }
+            finally { foreach (var waiting in before) CloseWaitingWindow(waiting.Value); }
+            return closedWith;
         }
 
         /// <summary>A waiting window for the page's next app window, at the page host's saved place.</summary>
@@ -96,7 +129,10 @@ namespace KitveiHakodeshDesktopApp
         {
             string name = AppWindowName + key;
             if (!main.WaitingWindows.ContainsKey(name))
-                name = main.WaitingWindows.Keys.FirstOrDefault(k => k.StartsWith(AppWindowName, StringComparison.Ordinal));
+            {
+                if (PlacesBeforeReload[main].Exists(p => p.WindowKey == key)) return null; // it has a place of its own
+                name = main.WaitingWindows.Keys.FirstOrDefault(IsAppWindowName);
+            }
             return name == null ? null : TakeWaitingWindow(main, name) as PageWindowForm;
         }
 
@@ -110,39 +146,85 @@ namespace KitveiHakodeshDesktopApp
         /// <summary>The page has drawn: windows it did not open again close.</summary>
         private static void CloseUnclaimedWaitingWindows(MainForm main)
         {
-            foreach (Form window in main.WaitingWindows.Values.ToList())
-            {
-                if (window is PageWindowForm page) page.ClosingByPage = true;
-                if (!window.IsDisposed) window.Close();
-            }
+            foreach (Form window in main.WaitingWindows.Values.ToList()) CloseWaitingWindow(window);
             main.WaitingWindows.Clear();
+        }
+
+        private static void CloseWaitingWindow(Form window)
+        {
+            if (window is PageWindowForm page) page.ClosingByPage = true;
+            if (!window.IsDisposed) window.Close();
+        }
+
+        /// <summary>Where a page window is: its free place, and whether it is maximized or snapped apart from that.</summary>
+        private sealed class PagePlace
+        {
+            public string WindowKey;
+            public Rectangle Bounds;
+            public bool Maximized;
+            public Rectangle SnapZone; // empty when not snapped
+        }
+
+        private static PagePlace PlaceOf(PageWindowForm window)
+        {
+            bool maximized = ScreenDocking.IsMaximizedWhenShown(window);
+            Rectangle snapped = Rectangle.Empty, free = Rectangle.Empty;
+            bool isSnapped = !maximized && ScreenDocking.TryGetSnap(window, out snapped, out free);
+            return new PagePlace
+            {
+                WindowKey = window.WindowKey,
+                Bounds = isSnapped ? free : window.WindowState == FormWindowState.Normal ? window.Bounds : window.RestoreBounds,
+                Maximized = maximized,
+                SnapZone = isSnapped ? snapped : Rectangle.Empty,
+            };
+        }
+
+        /// <summary>The windows of this page on screen now and where each is, as <see cref="ParseLayout"/> reads them.</summary>
+        private static string LayoutOf(MainForm main, List<string> keys)
+        {
+            var entries = new List<string>();
+            foreach (PageWindowForm window in PageWindows)
+            {
+                // A window the reader just closed is hidden for a moment (PageWindowForm.CloseWhenAnotherWindowStays): when the app quits it still comes back.
+                if (window.PageOwner != main || window.IsDisposed || (!window.Visible && !PageWindowsClosing.Contains(window)) || window.WindowKey == null) continue;
+                PagePlace place = PlaceOf(window);
+                Rectangle normal = place.Bounds, snapped = place.SnapZone;
+                int state = place.Maximized ? 1 : snapped.IsEmpty ? 0 : 2;
+                // Snapped: its free place, and after it the place it is snapped to.
+                string snap = state != 2 ? "" : string.Format(CultureInfo.InvariantCulture, ",{0},{1},{2},{3}", snapped.X, snapped.Y, snapped.Width, snapped.Height);
+                keys.Add(window.WindowKey);
+                entries.Add(string.Format(CultureInfo.InvariantCulture, "{0}@{1},{2},{3},{4},{5}",
+                    AppWindowName + window.WindowKey, normal.X, normal.Y, normal.Width, normal.Height, state) + snap);
+            }
+            return string.Join("|", entries);
+        }
+
+        /// <summary>The windows of a saved layout (<see cref="LayoutOf"/>).</summary>
+        private static List<PagePlace> ParseLayout(string layout)
+        {
+            var places = new List<PagePlace>();
+            foreach (string entry in layout.Split('|'))
+            {
+                if (!TryParseStartupWindow(entry, out string name, out Rectangle bounds, out bool maximized, out Rectangle snapZone)) continue;
+                if (!name.StartsWith(AppWindowName, StringComparison.Ordinal)) continue;
+                places.Add(new PagePlace { WindowKey = name.Substring(AppWindowName.Length), Bounds = bounds, Maximized = maximized, SnapZone = snapZone });
+            }
+            return places;
         }
 
         /// <summary>The app quits: the windows of this page on screen now come back first, next start.</summary>
         private static void RememberStartupWindows(MainForm main)
         {
-            var entries = new List<string>();
             var keys = new List<string>();
-            foreach (PageWindowForm window in PageWindows)
-            {
-                // A window the reader just closed is hidden for a moment (PageWindowForm.CloseWhenAnotherWindowStays): when the app quits it still comes back.
-                if (window.PageOwner != main || window.IsDisposed || (!window.Visible && !PageWindowsClosing.Contains(window)) || window.WindowKey == null) continue;
-                Rectangle normal = window.WindowState == FormWindowState.Normal ? window.Bounds : window.RestoreBounds;
-                int state = window.WindowState == FormWindowState.Maximized ? 1 : 0;
-                // Snapped: its free place, and after it the place it is snapped to.
-                string snap = "";
-                if (ScreenDocking.TryGetSnap(window, out Rectangle snapped, out Rectangle free))
-                {
-                    normal = free;
-                    state = 2;
-                    snap = string.Format(CultureInfo.InvariantCulture, ",{0},{1},{2},{3}", snapped.X, snapped.Y, snapped.Width, snapped.Height);
-                }
-                keys.Add(window.WindowKey);
-                entries.Add(string.Format(CultureInfo.InvariantCulture, "{0}@{1},{2},{3},{4},{5}",
-                    AppWindowName + window.WindowKey, normal.X, normal.Y, normal.Width, normal.Height, state) + snap);
-            }
+            string layout = LayoutOf(main, keys);
             DeleteForgottenSnapshots(keys);
-            try { AppSettingsRegistry.SetStartupWindows(main.WindowId, string.Join("|", entries)); }
+            SaveStartupWindows(main, layout);
+        }
+
+        /// <summary>Also when the workspace changes: after a crash the next start must not take the windows of the one left for its own.</summary>
+        private static void SaveStartupWindows(MainForm main, string layout)
+        {
+            try { AppSettingsRegistry.SetStartupWindows(main.WindowId, layout); }
             catch (Exception) { /* registry unwritable: the next start shows one window */ }
         }
 

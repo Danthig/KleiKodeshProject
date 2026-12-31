@@ -5,6 +5,7 @@ using KitveiHakodesh.Core.Settings;
 using KitveiHakodesh.Core.SeforimLibraryDownload;
 using KitveiHakodesh.Core.HebrewBooks;
 using KitveiHakodesh.Core.LocalFiles;
+using KitveiHakodesh.Core.LocalFiles.Explorer;
 using KitveiHakodesh.Core.WordDocuments;
 using KitveiHakodesh.Core.FastDocView;
 using KitveiHakodeshService.Dictionary;
@@ -82,9 +83,10 @@ public sealed class Dispatcher(
         "ping" or "getHttpPort" or "registerOwner" or "releaseOwner" or "stopIfUnowned"
         or "getSeforimDbPath" or "getFtsIndexFolder" or "getUpdateStatus"
         or "ftsIndexingStatus" or "catalogTocStatus" or "localFileIndexStatus" or "hbDownloadProgress"
-        or "indexBuildReasons" or "seforimLibraryDownloadStatus" or "pdfCompressStatus" or "localFileConversionProgress";
+        or "indexBuildReasons" or "seforimLibraryDownloadStatus" or "localFileConversionProgress" or "fastDocViewWatch";
 
-    public async Task<byte[]> DispatchAsync(byte[] request, CancellationToken ct)
+    /// <param name="clientGone">Completes when the asking client closes its connection (or the token cancels); null when not known.</param>
+    public async Task<byte[]> DispatchAsync(byte[] request, CancellationToken ct, Func<CancellationToken, Task>? clientGone = null)
     {
         RpcRequest? req;
         try
@@ -106,7 +108,7 @@ public sealed class Dispatcher(
 
         // A Windows service lives in session 0: no desktop, no user Word, no shell. The hosts do
         // those themselves; a request that still arrives here is answered, not left to hang.
-        if (Hosting.WindowsServiceMode.IsWindowsService && Hosting.WindowsServiceMode.IsDesktopOnlyOp(req.Op))
+        if ((Hosting.WindowsServiceMode.IsWindowsService && Hosting.WindowsServiceMode.IsDesktopOnlyOp(req.Op)) || Hosting.WindowsServiceMode.IsRefusedOutsideDev(req.Op))
             return RpcResponse.Err(Hosting.WindowsServiceMode.DesktopOnlyOpError(req.Op));
 
         // The calendar library (kleikodesh_calendar.dll): "calendar.<method>", arguments and answer
@@ -235,6 +237,8 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.Find(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindArgs>(req.Args))));
                 case "fastDocViewFindPlain":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.FindPlain(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindPlainArgs>(req.Args))));
+                case "fastDocViewCellPlaces":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.CellPlaces(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewCellPlacesArgs>(req.Args))));
                 case "fastDocViewFindTexts":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.FindTexts(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindTextsArgs>(req.Args))));
                 case "fastDocViewFindPlaces":
@@ -254,6 +258,10 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.NoteProperties(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewNotePropertiesArgs>(req.Args))));
                 case "fastDocViewNoteText":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.NoteText(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewNoteTextArgs>(req.Args))));
+                case "fastDocViewHeaderFooterText":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.HeaderFooterText(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewHeaderFooterTextArgs>(req.Args))));
+                case "fastDocViewHeaderFooterState":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.HeaderFooterState(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewHeaderFooterStateArgs>(req.Args))));
                 case "fastDocViewSelectionHtml":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.SelectionHtml(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewSelectionTextArgs>(req.Args))));
                 case "fastDocViewSelectionText":
@@ -265,6 +273,8 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.SaveEditsAsCopy(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewSaveCopyArgs>(req.Args))));
                 case "fastDocViewSaveEdits":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.SaveEdits(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewSaveEditsArgs>(req.Args))));
+                case "fastDocViewKeptVersions":
+                    return RpcResponse.Ok(MsgPack.Ser(global::KitveiHakodesh.Core.FastDocView.FastDocViewKeptVersions.Ask(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewKeptVersionsArgs>(req.Args))));
                 // A book's notebook file under the user's notebooks folder; made (folders + empty notebook) on the first typed character.
                 case "notebookFile":
                     return RpcResponse.Ok(MsgPack.Ser(global::KitveiHakodesh.Core.Notebooks.NotebookFiles.Locate(MsgPack.De<global::KitveiHakodesh.Core.Notebooks.NotebookFileArgs>(req.Args))));
@@ -390,8 +400,6 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.SerList(fastDocViewDocuments.Sections(MsgPack.De<FastDocViewDocumentArgs>(req.Args).DocumentId)));
                 case "fastDocViewPageSections":
                     return RpcResponse.Ok(MsgPack.SerList(fastDocViewDocuments.PageSections(MsgPack.De<FastDocViewDocumentArgs>(req.Args).DocumentId)));
-                case "fastDocViewPageAnchors":
-                    return RpcResponse.Ok(MsgPack.SerList(fastDocViewDocuments.PageAnchors(MsgPack.De<FastDocViewDocumentArgs>(req.Args).DocumentId)));
                 case "fastDocViewPagedLayoutLoad":
                 {
                     var a = MsgPack.De<FastDocViewPagedLayoutArgs>(req.Args);
@@ -416,6 +424,11 @@ public sealed class Dispatcher(
                 {
                     var a = MsgPack.De<FastDocViewScanArgs>(req.Args);
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.Scan(a.DocumentId, a.Blocks, a.SectionsVersion)));
+                }
+                case "fastDocViewWatch":
+                {
+                    var a = MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewWatchArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(await fastDocViewDocuments.WatchFile(a.DocumentId, a.Seen, ct).ConfigureAwait(false)));
                 }
                 case "fastDocViewProperties":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.Properties(MsgPack.De<FastDocViewDocumentArgs>(req.Args).DocumentId)));
@@ -551,6 +564,42 @@ public sealed class Dispatcher(
                     }
                 }
 
+                // The file explorer page (dev only: the app answers these itself, as the user) - Core ExplorerOperations.
+                case "explorerList":
+                {
+                    var listing = await ExplorerOperations.List(MsgPack.De<ExplorerPathArgs>(req.Args).Path ?? "");
+                    return RpcResponse.Ok(MsgPack.Ser(new ExplorerListResult
+                    {
+                        Entries = listing.Entries.ConvertAll(ExplorerEntryResult.Of),
+                        OtherFiles = listing.OtherFiles,
+                        Error = listing.Error,
+                    }));
+                }
+                case "explorerPlaces":
+                    return RpcResponse.Ok(MsgPack.Ser(new ExplorerPlacesResult
+                    {
+                        Places = (await ExplorerOperations.ListPlaces()).ConvertAll(p => new ExplorerPlaceResult { Path = p.Path, Name = p.Name, Kind = p.Kind }),
+                    }));
+                case "explorerNearest":
+                    return RpcResponse.Ok(MsgPack.Ser(new ExplorerPathArgs { Path = await ExplorerOperations.Nearest(MsgPack.De<ExplorerPathArgs>(req.Args).Path ?? "") }));
+                case "explorerDo":
+                {
+                    var a = MsgPack.De<ExplorerDoArgs>(req.Args);
+                    var answer = await ExplorerActions.Do(new ExplorerAction { Kind = a.Kind ?? "", Folder = a.Folder ?? "", Paths = a.Paths ?? [], Text = a.Text ?? "", MenuId = a.MenuId, Id = a.Id, Flag = a.Flag });
+                    return RpcResponse.Ok(MsgPack.Ser(new ExplorerDoResult
+                    {
+                        Ok = answer.Ok, Text = answer.Text, MenuId = answer.MenuId, Version = answer.Version, IsWhole = answer.IsWhole,
+                        Names = answer.Names.ConvertAll(n => new ExplorerChangedResult { Name = n.Name, IsOther = n.IsOther, CameOrWent = n.CameOrWent, Entry = n.Entry == null ? null : ExplorerEntryResult.Of(n.Entry) }),
+                        Items = answer.Items.ConvertAll(i => new ExplorerMenuItemResult { Id = i.Id, Label = i.Label, Verb = i.Verb, IconPng = i.IconPng, Separator = i.Separator, Disabled = i.Disabled, Checked = i.Checked, IsDefault = i.IsDefault, HasSubmenu = i.HasSubmenu, SubmenuKey = i.SubmenuKey }),
+                    }));
+                }
+                case "explorerIcon":
+                {
+                    var a = MsgPack.De<ExplorerIconArgs>(req.Args);
+                    var (key, png) = await ExplorerOperations.Icon(a.Path ?? "", a.IsFolder, a.Pixels);
+                    return RpcResponse.Ok(MsgPack.Ser(new ExplorerIconResult { Key = key, Png = png }));
+                }
+
                 // Hand a local file off to the OS's registered default program (shell-execute) —
                 // the same op name and args as the hosted app's bridge action.
                 // Token-gated like every /rpc op; the path is validated (absolute, canonical, no
@@ -595,66 +644,33 @@ public sealed class Dispatcher(
                     var a = MsgPack.De<WritePdfTailArgs>(req.Args);
                     if (!localFileGrants.TryValidateForShellOpen(a.Path, out string full, out string error))
                         return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Error = error }));
-                    string? writeError = PdfIncrementalSaveWriter.WriteTail(full, a.Offset, a.Tail, a.Anchor, a.Length);
+                    string? writeError = PdfReadOnlyMark.Write(full, a.ClearReadOnly,
+                        () => PdfIncrementalSaveWriter.WriteTail(full, a.Offset, a.Tail, a.Anchor, a.Length));
                     return RpcResponse.Ok(MsgPack.Ser(writeError is null
                         ? new OkOrErrorResult { Ok = true }
                         : new OkOrErrorResult { Error = writeError }));
                 }
 
-                // Lossless PDF compression (PDF viewer "Compress", and its folder batch). Core does
-                // the work (PdfCompressJobs); the page polls status, verifies both files with pdf.js,
-                // then commits (original -> backup beside the app) or discards. Errors go back whole.
-                case "pdfCompressStart":
-                {
-                    var a = MsgPack.De<PdfCompressArgs>(req.Args);
-                    if (!localFileGrants.TryValidateForShellOpen(a.Path, out string full, out string error))
-                        return RpcResponse.Ok(MsgPack.Ser(new PdfCompressStatusResult { Error = error }));
-                    var job = pdfCompress.Start(full);
-                    return RpcResponse.Ok(MsgPack.Ser(new PdfCompressStatusResult { JobId = job.Id }));
-                }
-                case "pdfCompressStatus":
-                {
-                    var a = MsgPack.De<PdfCompressArgs>(req.Args);
-                    try
-                    {
-                        var j = pdfCompress.Get(a.JobId);
-                        var r = j.Result;
-                        return RpcResponse.Ok(MsgPack.Ser(new PdfCompressStatusResult
-                        {
-                            JobId = j.Id, Done = j.Done, Status = r?.Status.ToString(), OriginalBytes = r?.OriginalBytes ?? j.OriginalLength,
-                            ResultBytes = r?.ResultBytes ?? 0, SavedPercent = r?.SavedPercent ?? 0, ImagesReencoded = r?.ImagesReencoded ?? 0,
-                            DuplicatesMerged = r?.DuplicatesMerged ?? 0, ElapsedMs = r?.ElapsedMs ?? 0, BackupPath = j.Backup,
-                            Error = j.Error ?? (r?.Status == global::KitveiHakodesh.Core.PdfCompress.PdfCompressStatus.Failed ? r.Error : null),
-                        }));
-                    }
-                    catch (Exception ex) { return RpcResponse.OkWithFailure(MsgPack.Ser(new PdfCompressStatusResult { Error = ex.ToString() }), req.Op, ex); }
-                }
-                case "pdfCompressRead":
-                {
-                    var a = MsgPack.De<PdfCompressArgs>(req.Args);
-                    try { return RpcResponse.Ok(MsgPack.Ser(new PdfCompressBytesResult { Bytes = pdfCompress.Read(a.JobId ?? "", a.Result) })); }
-                    catch (Exception ex) { return RpcResponse.OkWithFailure(MsgPack.Ser(new PdfCompressBytesResult { Error = ex.ToString() }), req.Op, ex); }
-                }
+                // Lossless PDF compression (PDF viewer "Compress", and its folder batch): what happens to a checked result
+                // of pdfCompressStream (Core PdfCompressJobs). Errors go back whole.
                 case "pdfCompressCommit":
                 case "pdfCompressDiscard":
                 case "pdfCompressConfirm":
                 case "pdfCompressUndo":
                 {
-                    var a = MsgPack.De<PdfCompressArgs>(req.Args);
+                    string id = MsgPack.De<PdfCompressArgs>(req.Args).JobId ?? "";
                     try
                     {
-                        string id = a.JobId ?? "";
-                        string? backup = null;
                         switch (req.Op)
                         {
-                            case "pdfCompressCommit": backup = pdfCompress.Commit(id); break;
+                            case "pdfCompressCommit": pdfCompress.Commit(id); break;
                             case "pdfCompressDiscard": pdfCompress.Discard(id); break;
                             case "pdfCompressConfirm": pdfCompress.Confirm(id); break;
                             default: pdfCompress.Undo(id); break;
                         }
-                        return RpcResponse.Ok(MsgPack.Ser(new PdfCompressStatusResult { JobId = id, Done = true, BackupPath = backup }));
+                        return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = true }));
                     }
-                    catch (Exception ex) { return RpcResponse.OkWithFailure(MsgPack.Ser(new PdfCompressStatusResult { Error = ex.ToString() }), req.Op, ex); }
+                    catch (Exception ex) { return RpcResponse.OkWithFailure(MsgPack.Ser(new OkOrErrorResult { Error = ex.ToString() }), req.Op, ex); }
                 }
                 case "pdfCompressListFolder":
                 {
@@ -673,7 +689,8 @@ public sealed class Dispatcher(
                     var a = MsgPack.De<WritePdfFileArgs>(req.Args);
                     if (!localFileGrants.TryValidateForShellOpen(a.Path, out string full, out string error))
                         return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Error = error }));
-                    string? writeError = PdfFileWriter.Write(full, a.Bytes, mustExist: true);
+                    string? writeError = PdfReadOnlyMark.Write(full, a.ClearReadOnly,
+                        () => PdfFileWriter.Write(full, a.Bytes, mustExist: true));
                     return RpcResponse.Ok(MsgPack.Ser(writeError is null
                         ? new OkOrErrorResult { Ok = true }
                         : new OkOrErrorResult { Error = writeError }));
@@ -732,7 +749,7 @@ public sealed class Dispatcher(
                         checkError = "updates are checked only by the installed copy";
                     else
                     {
-                        try { await updater.FindOrDownloadNewerInstallerAsync(ct); }
+                        try { await updater.FindOrDownloadNewerInstallerAsync(ct, waitForAddin: true); }
                         catch (OperationCanceledException) { throw; }
                         catch (Exception ex)
                         {
@@ -752,14 +769,15 @@ public sealed class Dispatcher(
                     // A dev build or an unzipped copy never starts the installer (see UpdaterService).
                     if (!Hosting.WindowsServiceMode.IsInstalledCopy)
                         return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = false, Error = "updates are installed only by the installed copy" }));
-                    var ready = KitveiHakodeshService.KitveiHakodesh.Updater.ReadyInstaller(userAsked: true);
-                    if (ready is null)
-                        return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = false, Error = "no update is ready" }));
-                    // No arguments, ever: the installer is a release of its own (a flag it does not
-                    // know has wedged updates before). It asks to close Word and the app itself.
-                    Hosting.UserSessionProcess.Launch(ready.Value.Path);
-                    return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = true }));
+                    string? installError = await updater.InstallAsync(clientGone, ct);
+                    return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = installError is null, Error = installError }));
                 }
+
+                // The user would not wait for the newer release installUpdate is getting: it goes on at
+                // once with the installer already downloaded, and answers its own call.
+                case "installUpdateWithoutWaiting":
+                    updater.InstallWithoutWaiting();
+                    return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = true }));
 
                 // A host using this console instance says hello / goodbye (Http/OwnerWatcher). The
                 // installed Windows service ignores both.
@@ -814,10 +832,39 @@ public sealed class Dispatcher(
                     }));
                 }
 
+                // The libraries the setup wizard offers. One in use from anywhere else (a file the
+                // user picked) is not listed; the page shows its path from getSeforimDbPath.
+                case "listSeforimLibraries":
+                {
+                    string? inUse = SeforimDbLocator.Resolve();
+                    return RpcResponse.Ok(MsgPack.Ser(new SeforimLibrariesResult
+                    {
+                        Libraries = SeforimDbFoundLibraries.List().ConvertAll(l => new SeforimLibraryRow
+                        {
+                            App = l.App, Path = l.Path,
+                            Current = inUse is not null && SeforimDbFoundLibraries.SamePath(l.Path, inUse),
+                        }),
+                    }));
+                }
+
+                // The user confirmed the library in use (the setup wizard): saved as their choice, so
+                // another app installed later does not take its place. Same database: no restart.
+                case "keepSeforimDbPath":
+                {
+                    if (!SeforimDbLocator.IsCustom() && SeforimDbLocator.Resolve() is { } kept)
+                        SeforimDbLocator.SaveRegistryPath(kept);
+                    return RpcResponse.Ok(MsgPack.Ser(new DbPathResult
+                    {
+                        InstanceId = InstanceId,
+                        Path = SeforimDbLocator.Resolve() ?? "", IsCustom = SeforimDbLocator.IsCustom(),
+                    }));
+                }
+
+                // A folder may be given too (a portable Otzaria's): the reply names the file found in it.
                 case "setSeforimDbPath":
                 {
                     var a = MsgPack.De<DbPathArgs>(req.Args);
-                    string p = SeforimDbLibrarySwitcher.NormalizePath(a.Path);
+                    string p = SeforimDbLibrarySwitcher.DatabaseOf(SeforimDbLibrarySwitcher.NormalizePath(a.Path));
                     switch (SwitchLibrary(p))
                     {
                         case SeforimDbLibrarySwitcher.SwitchOutcome.EmptyPath:
@@ -958,6 +1005,7 @@ public sealed class Dispatcher(
                     if (r.NotFound) return RpcResponse.Ok(MsgPack.Ser(new HbDownloadResult { NotFound = true, Detail = r.Detail }));
                     if (r.Error == "cancelled") return RpcResponse.Ok(MsgPack.Ser(new HbDownloadResult { Cancelled = true }));
                     if (r.Error == "network error") return RpcResponse.Ok(MsgPack.Ser(new HbDownloadResult { NoInternet = true, Detail = r.Detail }));
+                    if (r.Error == "stalled") return RpcResponse.Ok(MsgPack.Ser(new HbDownloadResult { Stalled = true, Detail = r.Detail }));
                     return RpcResponse.Ok(MsgPack.Ser(new HbDownloadResult { Error = r.Error ?? "download failed", Detail = r.Detail }));
                 }
 
@@ -991,7 +1039,7 @@ public sealed class Dispatcher(
                     // The folder picker, then the engine's check-only plan of the folder (the page shows it before installing).
                     var a = MsgPack.De<global::KitveiHakodesh.Core.SemanticSearch.SemanticFolderArgs>(req.Args);
                     string? folder = string.IsNullOrEmpty(a?.MirrorDir)
-                        ? await global::KitveiHakodesh.Core.LocalFiles.NativeFolderPicker.PickAsync("Semantic vectors folder (Otzaria mirror)")
+                        ? await global::KitveiHakodesh.Core.LocalFiles.NativeFolderPicker.PickAsync(a?.Title ?? "")
                         : a!.MirrorDir;
                     if (folder == null) return RpcResponse.Ok(MsgPack.Ser(new global::KitveiHakodesh.Core.SemanticSearch.SemanticFolderPlan()));
                     return RpcResponse.Ok(MsgPack.Ser(await Task.Run(() => semantic.CheckFolder(folder, ct), ct)));
@@ -1005,7 +1053,8 @@ public sealed class Dispatcher(
                 {
                     var r = new SemanticRemoveResult();
                     try { r.Freed = await Task.Run(semantic.Remove, ct); }
-                    catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException) { r.Error = ex.Message; }
+                    catch (global::KitveiHakodesh.Core.SemanticSearch.SemanticRefusedException ex) { r.ErrorCode = ex.Code; r.Error = ex.Message; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { r.ErrorCode = "inUse"; r.Error = ex.Message; }
                     return RpcResponse.Ok(MsgPack.Ser(r));
                 }
                 case "semanticResetFolder":
@@ -1036,7 +1085,7 @@ public sealed class Dispatcher(
                 {
                     var r = new SemanticFeedbackSendResult();
                     try { r.Sent = await semantic.SendFeedbackAsync(); }
-                    catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or TaskCanceledException) { r.Error = ex.Message; }
+                    catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or TaskCanceledException) { (r.ErrorCode, r.Error) = (SemanticFeedbackSendResult.CodeOf(ex), ex.Message); }
                     return RpcResponse.Ok(MsgPack.Ser(r));
                 }
                 // "Report a mistake": posted by the service, the collector has no CORS headers.
@@ -1050,7 +1099,7 @@ public sealed class Dispatcher(
                 {
                     var r = new SemanticFeedbackSendResult();
                     try { await semantic.DeleteFeedbackAsync(); }
-                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { r.Error = ex.Message; }
+                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { (r.ErrorCode, r.Error) = (SemanticFeedbackSendResult.CodeOf(ex), ex.Message); }
                     return RpcResponse.Ok(MsgPack.Ser(r));
                 }
 
@@ -1099,6 +1148,15 @@ public sealed class Dispatcher(
                     var a = MsgPack.De<global::KitveiHakodesh.Core.HebrewBooks.DtSearch.HebrewBooksDtSearchStatusArgs>(req.Args);
                     return RpcResponse.Ok(MsgPack.Ser(await global::KitveiHakodesh.Core.HebrewBooks.DtSearch.HebrewBooksDtSearchHost.StatusAsync(a.Config ?? new(), a.Start, ct)));
                 }
+
+                // The page of a found book's first hit (its search rows have none), asked per book shown.
+                case "hebrewBooksDtSearchHitPage":
+                    return RpcResponse.Ok(MsgPack.Ser(await global::KitveiHakodesh.Core.HebrewBooks.DtSearch.HebrewBooksDtSearch.HitPageAsync(
+                        MsgPack.De<global::KitveiHakodesh.Core.HebrewBooks.DtSearch.HebrewBooksDtSearchHitPageArgs>(req.Args), ct)));
+
+                // The one-time Windows permission an hbsearch without --listen needs (an administrator's consent); Cancelled = declined.
+                case "hebrewBooksDtSearchAllowPort":
+                    return RpcResponse.Ok(MsgPack.Ser(new PickFolderResult { Cancelled = !await Hosting.DtSearchAsUser.AllowPortAsync(ct) }));
 
                 // Stops our own copy of hbsearch.exe (the page left the DT search); the installed service is never touched.
                 case "hebrewBooksDtSearchStop":
@@ -1380,7 +1438,7 @@ public sealed class Dispatcher(
                 case "nakdanWordOptions":
                 {
                     var nakdanArgs = MsgPack.De<NakdanWordOptionsArgs>(req.Args);
-                    return RpcResponse.Ok(MsgPack.Ser(await Task.Run(() => global::KitveiHakodesh.Core.Nakdan.NakdimonNakdan.WordOptions(nakdanArgs.Context ?? "", nakdanArgs.Offset), ct)));
+                    return RpcResponse.Ok(MsgPack.Ser(await Task.Run(() => global::KitveiHakodesh.Core.Nakdan.NakdimonNakdan.WordOptions(nakdanArgs.Context ?? "", nakdanArgs.Offset, nakdanArgs.Length), ct)));
                 }
 
                 // ── Seforim DB — catalog ───────────────────────────────────────
@@ -1496,6 +1554,19 @@ public sealed class Dispatcher(
                 {
                     var a = MsgPack.De<global::KitveiHakodesh.Core.PdfText.PdfViewHistoryArgs>(req.Args);
                     global::KitveiHakodesh.Core.PdfText.PdfViewHistoryStore.Set(a.Fingerprint, a.Properties ?? "{}");
+                    return RpcResponse.Ok(MsgPack.Ser(true));
+                }
+
+                // What the reader needs to show each PDF again at once, on disk beside the app (Core).
+                case "pdfStartPagesLoad":
+                {
+                    var a = MsgPack.De<global::KitveiHakodesh.Core.PdfText.PdfStartPageArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(global::KitveiHakodesh.Core.PdfText.PdfStartPageStore.Load(a.File, a.StampOnly)));
+                }
+                case "pdfStartPagesSave":
+                {
+                    var a = MsgPack.De<global::KitveiHakodesh.Core.PdfText.PdfStartPageArgs>(req.Args);
+                    global::KitveiHakodesh.Core.PdfText.PdfStartPageStore.Save(a.File, a.Data);
                     return RpcResponse.Ok(MsgPack.Ser(true));
                 }
 
@@ -1693,6 +1764,12 @@ public sealed class Dispatcher(
                 {
                     var a = MsgPack.De<FindCatalogBooksArgs>(req.Args);
                     return RpcResponse.Ok(MsgPack.Ser(new CatalogBooksResult { Rows = seforim.Queries.FindCatalogBooks(a.Query, a.Limit, a.Prefix) }));
+                }
+
+                case "findCatalogCategoryTitles":
+                {
+                    var a = MsgPack.De<FindCatalogCategoryTitlesArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(new CatalogCategoryTitlesResult { Titles = seforim.Queries.FindCatalogCategoryTitles(a.Query, a.Limit) }));
                 }
 
                 case "resolveCatalogBook":
@@ -2184,6 +2261,13 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(await userSpaceFolderIndexes.RemoveFolderAsync(a.Folder ?? "")));
                 }
 
+                // Deletes a place's indexes and builds them again from nothing ("" or what went wrong, one line per index).
+                case "userSpaceFolderIndexReset":
+                {
+                    var a = MsgPack.De<UserSpaceFolderIndexFolderArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(await userSpaceFolderIndexes.ResetLocationAsync(a.Location ?? "")));
+                }
+
                 // Pauses or resumes a folder's index (kept across restarts): a pause stops its pass and PDF reading, a resume goes on.
                 case "userSpaceFolderIndexSetPaused":
                 {
@@ -2364,7 +2448,7 @@ public sealed class Dispatcher(
             // view: a broken pipe), that write fails too: the stream simply ends - a normal
             // disconnect, not an error. Any other write failure is still reported.
             try { await writeFrame(RpcResponse.Err(req!.Op!, ex)); }
-            catch (Exception gone) when (gone is System.IO.IOException or ObjectDisposedException)
+            catch (Exception gone) when (gone is System.IO.IOException or ObjectDisposedException or OperationCanceledException)
             {
                 // Client disconnected: end the stream quietly - unless the op itself failed for
                 // another reason, which still deserves a trace.
@@ -2426,6 +2510,19 @@ public sealed class Dispatcher(
                 var a = MsgPack.De<global::KitveiHakodesh.Core.Ocr.PdfOcrPagesArgs>(req.Args);
                 await global::KitveiHakodesh.Core.Ocr.PdfOcr.HeadersAsync(a.Source ?? new(), a.Pages ?? [],
                     line => writeFrame(RpcResponse.Ok(MsgPack.Ser(line))), ct);
+                return true;
+            }
+
+            // Lossless compression of one PDF, compressed and checked in a helper process (Core PdfCompressJobs): progress frames, then one
+            // with Done. The page closing the stream is its Stop: the helper is ended and its file deleted.
+            case "pdfCompressStream":
+            {
+                IdleMemoryTrimmer.Touch();
+                var a = MsgPack.De<PdfCompressArgs>(req.Args);
+                if (!localFileGrants.TryValidateForShellOpen(a.Path, out string full, out string error))
+                    await writeFrame(RpcResponse.Ok(MsgPack.Ser(new global::KitveiHakodesh.Core.PdfCompress.PdfCompressFrame { Done = true, Status = "Failed", Error = error })));
+                else
+                    await pdfCompress.RunAsync(full, frame => writeFrame(RpcResponse.Ok(MsgPack.Ser(frame))), ct);
                 return true;
             }
 

@@ -75,6 +75,8 @@ public sealed class FastDocViewSummary
     public int SectionsVersion { get; set; }
     /// <summary>The copy's <see cref="FastDocViewBlocks.Version"/> now: 0 at an open, carried on by a save (the saved file's copy holds the same blocks).</summary>
     public int Version { get; set; }
+    /// <summary>The file a .docx copy reads (<see cref="global::FastDocView.Docx.DocxWindowedDocument.FileStamp"/>): the same in another opening, the same file. Null: another format, or its index is not made yet.</summary>
+    public string? FileStamp { get; set; }
     /// <summary>The page cancelled this open (<c>fastDocViewCancelOpen</c>) before it finished: nothing opened, and
     /// nothing else here is set. An answer the page asked for, not a failure.</summary>
     public bool Cancelled { get; set; }
@@ -91,6 +93,8 @@ public sealed class FastDocViewNote
     /// <summary>Drawn while the index was still building with something only the final index knows (a field, a
     /// numbering format): the notes pane fetches it again, and the notes search searches it again, once the index is complete.</summary>
     public bool Provisional { get; set; }
+    /// <summary>A field in its text read the body (REF ...): the page reads it again after an edit that tells something elsewhere. Told with the text only (<c>fastDocViewNotes</c>).</summary>
+    public bool ReadsOtherBlocks { get; set; }
 }
 
 [MessagePackObject(keyAsPropertyName: true)]
@@ -102,6 +106,13 @@ public sealed class FastDocViewBlock
     public List<FastDocViewNote> Notes { get; set; } = [];
     /// <summary>Drawn before the index was final with something only the final index knows - fetch it again once the index is complete.</summary>
     public bool Provisional { get; set; }
+    /// <summary>The list its label is counted in (null: no number), and the levels, a bit each, whose numbers the label shows.</summary>
+    public int? List { get; set; }
+    public int Levels { get; set; }
+    /// <summary>A field in it read other blocks. With the list: what an edit elsewhere is checked against (<see cref="FastDocViewBlocksChange"/>).</summary>
+    public bool ReadsOtherBlocks { get; set; }
+    /// <summary>A counted field (SEQ, AUTONUM, LISTNUM) in it.</summary>
+    public bool ShowsCounter { get; set; }
 }
 
 /// <summary>What <c>fastDocViewBlocks</c> returns.</summary>
@@ -250,6 +261,23 @@ public sealed class FastDocViewHeading
     public string Text { get; set; } = "";
 }
 
+/// <summary>What <c>fastDocViewWatch</c> returns: whether another program changed the file (else nothing for a while: the page asks again).</summary>
+[MessagePackObject(keyAsPropertyName: true)]
+public sealed class FastDocViewWatchResult
+{
+    public bool Changed { get; set; }
+    /// <summary>The changed file, for the next question's <see cref="FastDocViewWatchArgs.Seen"/>.</summary>
+    public string Stamp { get; set; } = "";
+}
+
+[MessagePackObject(keyAsPropertyName: true)]
+public sealed class FastDocViewWatchArgs
+{
+    public string DocumentId { get; set; } = "";
+    /// <summary>A change told already for this copy (its file could not be opened): not told again.</summary>
+    public string? Seen { get; set; }
+}
+
 /// <summary>What <c>fastDocViewScan</c> returns: the index state after one more step.</summary>
 [MessagePackObject(keyAsPropertyName: true)]
 public sealed class FastDocViewScanResult
@@ -360,15 +388,6 @@ public sealed class FastDocViewHeaderFooterIds
     public int FooterDefault { get; set; }
     public int FooterFirst { get; set; }
     public int FooterEven { get; set; }
-}
-
-/// <summary>A page break Word or LibreOffice saved in the file: where the paged view may start measuring near a far page.</summary>
-[MessagePackObject(keyAsPropertyName: true)]
-public sealed class FastDocViewPageAnchor
-{
-    public int BlockIndex { get; set; }
-    public bool IsAtBlockStart { get; set; }
-    public int PageIndex { get; set; }
 }
 
 [MessagePackObject(keyAsPropertyName: true)]

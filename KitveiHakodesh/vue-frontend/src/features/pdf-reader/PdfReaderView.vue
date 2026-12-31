@@ -17,6 +17,7 @@ import { usePdfZoomInput } from './usePdfZoomInput'
 import { usePdfHandTool } from './usePdfHandTool'
 import { usePdfPresentation } from './usePdfPresentation'
 import PdfPropertiesDialog from './PdfPropertiesDialog.vue'
+import PdfReadOnlyDialog from './PdfReadOnlyDialog.vue'
 import PdfPrintChoiceDialog from './PdfPrintChoiceDialog.vue'
 import AlertDialog from '@/components/AlertDialog.vue'
 import PdfOrganizerWindow from '@/features/pdf-organizer/PdfOrganizerWindow.vue'
@@ -56,7 +57,8 @@ import { usePdfOutline, type PdfOutlineNode } from './usePdfOutline'
 import { usePdfOutlineEdit } from './usePdfOutlineEdit'
 import { usePdfReaderOcr } from './usePdfReaderOcr'
 import { pdfOcrSourceOf } from './pdfOcrService'
-import PdfCompressDialog from './compress/PdfCompressDialog.vue'
+import { useAppWindowKey } from '@/composables/appWindow'
+import { registerCompressViewer, startCompressRun } from './compress/pdfCompressRun'
 import { listFolderPdfs } from './compress/pdfCompressService'
 import { pickFolder } from '@/webview-host/bridge'
 import PdfReaderOcrBar from './PdfReaderOcrBar.vue'
@@ -80,8 +82,11 @@ import type { OcrScript } from './pdfOcrTypes'
 import { findOutlineItem, type OutlineItemLike } from './findOutlineItem'
 import type { CommentaryPanelsControls } from '@/features/book-view/commentary/commentaryPanelButtons'
 import type { CommentarySlot } from '@/features/book-view/bookViewTypes'
+import { useReaderSearchOptions, type OpenedSearch } from '@/composables/useReaderSearchOptions'
 import { hostDiagLog } from '@/webview-host/hostDiagLog'
 import { streamedAddressOf } from '@/webview-host/fileStreamWorker'
+import { oneSaveAtATime } from '@/utils/oneSaveAtATime'
+import { buildPdfPageLink } from '@/utils/appDeepLink'
 
 /** The new PDF view: PDF.js's headless scroller with our own toolbar and the book view's search bar. */
 const props = defineProps<{
@@ -91,6 +96,8 @@ const props = defineProps<{
   filePath?: string | null
   /** The file the in-document search reads when there is no `filePath` (a HebrewBooks edition's downloaded copy). */
   searchPath?: string | null
+  /** The file Save writes into: `filePath`, or a HebrewBooks book in the reader's own folder. None: Save asks where (Save As). */
+  savePath?: string | null
   /** Opens at the outline entry matching this breadcrumb path (a section, "A · B"), when given. */
   outlineTarget?: string | null
   /** Opens at this 1-based page (an indexed folder search's PDF hit), when given. */
@@ -112,10 +119,11 @@ const emit = defineEmits<{
 }>()
 
 const container = ref<HTMLDivElement | null>(null)
-const pdf = usePdfScroller(container)
+const pdf = usePdfScroller(container, () => props.filePath ?? props.searchPath ?? null)
 /** How far the open is (usePdfScroller's steps to the first drawn page), for PdfReaderPage's bar. */
 watch(() => pdf.loadProgress.value, (percent) => emit('progress', percent), { immediate: true })
-watch(() => pdf.loading.value && !pdf.loadFailure.value, (loading) => emit('loading', loading))
+// Not when the viewer starts on the file's saved pages (back to its tab): the reader never left it.
+watch([() => pdf.loading.value && !pdf.loadFailure.value, pdf.startsOnSaved], ([loading, saved]) => emit('loading', loading && !saved))
 // Page thumbnails (panel and organizer) share one engine per document: it renders behind this
 // view's pages and takes their drawn canvases; a closed document's thumbnails are freed.
 let detachThumbnails: (() => void) | null = null
@@ -138,12 +146,17 @@ const bodyEl = ref<HTMLDivElement | null>(null)
 const presentation = usePdfPresentation(bodyEl, pdf)
 pdf.viewHistory.setSuspended(() => presentation.active.value)
 const showProperties = ref(false)
-// Lossless compression (compress/): the files to compress while the dialog is open.
-const compressPaths = ref<string[] | null>(null)
+// Lossless compression (compress/): the app's run, shown at the window's corner; this view only starts it, and shows the file anew once it was replaced.
+const appWindowKey = useAppWindowKey()
+const isHeldByCompress = ref(false)
+function compress(paths: string[]) {
+  if (!startCompressRun(paths, appWindowKey)) showToast(t('pdfReader.compress.busy'))
+}
 function compressThisFile() {
   if (!props.filePath) return
-  if (saving.canSave.value) return showToast(t('pdfReader.compress.unsaved'))
-  compressPaths.value = [props.filePath]
+  if (ocrTextLayer.running.value) return showToast(t('pdfReader.compress.ocrRunning'))
+  if (saving.dirty.value || organizerDirty.value) return showToast(t('pdfReader.compress.unsaved'))
+  compress([props.filePath])
 }
 async function compressFolder() {
   try {
@@ -151,17 +164,18 @@ async function compressFolder() {
     if (!folder) return
     const files = await listFolderPdfs(folder)
     if (!files.length) return showToast(t('pdfReader.compress.noPdfs'))
-    compressPaths.value = files
+    compress(files)
   } catch (e) {
     console.error('[pdfCompress] folder:', e)
+    showToast(t('pdfReader.compress.folderFailed'), { variant: 'error' })
   }
 }
-// The dialog closed: when this tab's own file was replaced, show it from disk (fresh URL).
-function onCompressClosed(changed: boolean) {
-  const own = !!props.filePath && !!compressPaths.value?.some((p) => p.toLowerCase() === props.filePath!.toLowerCase())
-  compressPaths.value = null
-  if (changed && own) onOrganizerSaved()
-}
+onBeforeUnmount(registerCompressViewer({
+  path: () => props.filePath ?? null,
+  hasUnsavedChanges: () => saving.dirty.value || organizerDirty.value || ocrTextLayer.running.value,
+  hold: (isHeld) => { isHeldByCompress.value = isHeld },
+  reload: onOrganizerSaved,
+}))
 // OCR: drag a box over the pages to read its text (script / force choices in the shared pdfOcrStore).
 // OCR runs in the service: it reads the file itself while the view shows it unchanged, else the document's bytes.
 const ocrSourceOf = pdfOcrSourceOf(() => props.filePath ?? null, () => saving.dirty.value || organizerDirty.value)
@@ -243,7 +257,7 @@ const settingsStore = useSettingsStore()
 
 // Table of contents: the PDF's outline in the readers' side panel (a dropdown from its
 // toolbar button - SidePanel).
-const outline = usePdfOutline(pdf.pdfDocument, pdf.pageNumber)
+const outline = usePdfOutline(pdf.pdfDocument, pdf.pageNumber, pdf.loading)
 // Outline editing; outlineEdit.buildSaveOutline() is what the save passes as saveDocument({ outline }).
 const outlineEdit = usePdfOutlineEdit(outline, pdf.pdfDocument, pdf.pageNumber, ocrSourceOf)
 const tocVisible = ref(false)
@@ -270,7 +284,8 @@ pdf.viewHistory.onRestoreCursorTool((tool) => (handTool.enabled.value = tool ===
 watch(handTool.enabled, (on) => pdf.viewHistory.saveCursorTool(on ? CursorTool.HAND : CursorTool.SELECT), { flush: 'sync' })
 const comments = usePdfComments(pdf, computed(() => tocVisible.value && sideMode.value === 'comments'), notes)
 /** The folder search's query this PDF was opened with, read by that search's rules until the reader edits it. */
-const openedSearch = ref<{ query: string; maxWordDistance: number; requireOrdered: boolean } | null>(null)
+const openedSearch = ref<OpenedSearch | null>(null)
+const searchOptions = useReaderSearchOptions({ opened: openedSearch, stateKey: props.tabId ? `${props.tabId}|${props.filePath ?? props.url}` : null })
 /**
  * The in-document search: done wholly in the service (usePdfDocumentSearch - PDFium, its index beside the app), as
  * FastDocView's; pdf.js only marks the matches on the pages it draws. The typed words are matched in order, next to each
@@ -278,7 +293,7 @@ const openedSearch = ref<{ query: string; maxWordDistance: number; requireOrdere
  */
 const docSearch = usePdfDocumentSearch(pdf, {
   filePath: () => props.filePath ?? props.searchPath ?? null,
-  openedSearchLanguage: (text) => (openedSearch.value?.query.trim() === text.trim() ? openedSearch.value : null),
+  searchOptions,
 })
 const searchResults = usePdfSearchResults(pdf, docSearch)
 const bookmarksOwner = computed(() => pdfBookmarksKey(props.filePath || props.url || ''))
@@ -403,9 +418,13 @@ function toggleOrganizer() {
   else organizerOpen.value = true
 }
 // The organizer wrote the file: show it from disk (a fresh URL: no cached read of the old bytes).
+let organizerReopening: Promise<void> | undefined
 function onOrganizerSaved() {
+  organizerReopening = openFromDisk()
+}
+async function openFromDisk(): Promise<void> {
   const url = props.url
-  if (url) void pdf.open(`${url}${url.includes('?') ? '&' : '?'}kk-saved=${Date.now()}`, pdf.viewState())
+  if (url) await pdf.open(`${url}${url.includes('?') ? '&' : '?'}kk-saved=${Date.now()}`, pdf.viewState())
 }
 
 // Search: the book view's ReadingSearchBar, driving the service's search (docSearch).
@@ -418,6 +437,8 @@ function onQueryChange(q: string) {
   if (q.trim() !== query.value.trim()) openedSearch.value = null
   query.value = q
 }
+// Emptied by the reader's own change or by the search itself (pages edited): the opened search is over.
+watch(query, (q) => { if (!q.trim()) openedSearch.value = null }, { flush: 'sync' })
 let takenSearch: typeof props.initialSearch = null
 // A folder search's hit opened here: its query in the open bar (like FastDocView), once the document is loaded.
 watch(
@@ -441,7 +462,19 @@ const stopFindBarRestore = watch(() => pdf.pdfDocument.value, (doc) => {
   if (!props.initialSearch) findBar.restore()
   queueMicrotask(() => stopFindBarRestore())
 }, { immediate: true })
+/** The query closing the bar emptied: find again brings it back. */
+let lastQuery = ''
+/** Find again pressed before its results are in: the step is made when they come. */
+let owedStep: { query: string; direction: 'forward' | 'backward' } | null = null
+watch(docSearch.matchCount, (count) => {
+  if (!count || !owedStep) return
+  const { query: owedQuery, direction } = owedStep
+  owedStep = null
+  if (owedQuery === query.value) docSearch.step(direction)
+})
 function closeSearch() {
+  if (query.value.trim()) lastQuery = query.value
+  owedStep = null
   searchVisible.value = false
   searchKeepsFocus.value = false      // opened again by the reader: it takes the focus
   openedSearch.value = null
@@ -463,10 +496,17 @@ function openSearchWithSelection() {
   }
   searchVisible.value = true
 }
-/** F3 / Shift+F3: the next / previous match of the current query. */
+/** Ctrl+G / F3, with Shift the previous: the next / previous match of the current query. */
 function findAgain(previous: boolean): boolean {
-  if (!searchVisible.value || !query.value.trim()) return false
-  docSearch.step(previous ? 'backward' : 'forward')
+  // the bar closed: it opens on the selected text or the last query, as Chromium's Find Next
+  if (!searchVisible.value && !query.value.trim()) {
+    openSearchWithSelection()
+    if (!query.value.trim()) onQueryChange(lastQuery)
+  }
+  if (!query.value.trim()) return false
+  const direction = previous ? 'backward' : 'forward'
+  if (docSearch.matchCount.value) docSearch.step(direction)
+  else owedStep = { query: query.value, direction }
   return true
 }
 /** Why the document did not open, in the reader's words (pdfLoadErrors). */
@@ -506,7 +546,7 @@ async function stampPageNumbersInDocument() {
   }
 }
 const saving = usePdfSave(pdf, outlineEdit, notes, {
-  filePath: () => props.filePath ?? null,
+  filePath: () => props.savePath ?? null,
   fileName: () => props.fileName ?? null,
   url: () => props.url ?? null,
   onSavedAs: async (filePath, fileName) => {
@@ -560,7 +600,9 @@ const outlineEntries = computed<BridgeOutlineEntry[]>(() => {
 if (props.tabId) {
   const tabId = props.tabId
   // No outline: "page X of Y" (the page label when the document has them), as the old viewer.
-  watch([outline.activeNodeId, outlineEntries, pdf.pageNumber, pdf.pageCount, pdf.pageLabels], ([id]) => {
+  watch([outline.activeNodeId, outlineEntries, pdf.pageNumber, pdf.pageCount, pdf.pageLabels, pdf.loading], ([id]) => {
+    // While the file opens the title keeps the place it had: the viewer is not at the reader's page yet.
+    if (pdf.loading.value) return
     const tab = tabStore.tabs.find((t) => t.id === tabId)
     if (!tab || tab.route !== '/pdf-view') return
     const tocPath = outlineEntries.value.length
@@ -577,14 +619,28 @@ if (props.tabId) {
       if (node) onOutlineSelect(node)
     },
     hasUnsavedChanges: () => saving.dirty.value || organizerDirty.value,
-    discardDraft: () => void draft.discardDraft(),
-    save: async () => {
+    discardDraft: () => draft.discardDraft(),
+    revert: async () => {
+      // (the organizer's pages are of the document given up)
+      organizerOpen.value = false
+      organizerDirty.value = false
+      await draft.discardDraft()
+      await openFromDisk()
+    },
+    asksUser: () => !props.savePath || saving.readOnlyPrompt.isOpen.value || !!organizerWindow.value?.asksUser(),
+    save: oneSaveAtATime(() => saving.dirty.value || organizerDirty.value, async () => {
+      await organizerReopening?.catch(() => {})      // (its file is written already, and holds the marks still told of as unsaved)
       // The organizer's page changes first (they build on the open document, marks included), then what is left.
       // Its file already holds the viewer's marks, notes and outline (staged into the build): nothing is left to save.
-      if (organizerDirty.value) return (await organizerWindow.value?.save()) === true
+      // Saved once the file is open again: until then the old document's marks still count as unsaved, and a close would ask about them.
+      if (organizerDirty.value) {
+        const isSaved = (await organizerWindow.value?.save()) === true
+        if (isSaved) await organizerReopening
+        return isSaved
+      }
       if (!saving.dirty.value) return true
-      return props.filePath ? saving.save() : saving.saveAs()
-    },
+      return saving.save()
+    }),
   })
   onBeforeUnmount(() => bookViewStore.unregisterPdfBridge(tabId))
 }
@@ -762,6 +818,7 @@ const selectionActions = usePdfSelectionActions({
 const contextMenu = usePdfReaderContextMenu(container, contextMenuRef, {
   isBlocked: () => ocr.isActive.value || editing.mode.value !== AnnotationEditorType.NONE,
   copyPageAsImage: () => void output.copyPageAsImage(),
+  pageLink: (page) => buildPdfPageLink(props.filePath, page),
   searchInLibrary: (q) => paneNavigation.openBookTarget({ route: '/search', title: t('bookView.copy.searchTabTitle', { query: q }), searchQuery: q }),
   searchInCatalog: (q) => useHostSearchStore().openCatalogSearch(q),
   noteAtSelection: notes.noteAtSelection,
@@ -770,7 +827,7 @@ const contextMenu = usePdfReaderContextMenu(container, contextMenuRef, {
   addBookmark: () => addBookmark(),
   deleteHighlightsAt,
 })
-// Add a bookmark at the current place (toolbar button, Ctrl+Shift+D): the app's dropdown
+// Add a bookmark at the current place (toolbar button, Ctrl+D): the app's dropdown
 // (ContextMenu) under the toolbar's bookmark button - its heading the page, a name box under it
 // (BookmarkNameMenuRow): saved on Enter or with a name, dropped when closed empty / Esc. The side
 // panel is left as it is.
@@ -826,7 +883,7 @@ usePdfReaderShortcuts(root, container, pdf, {
   closeSearch: () => (searchVisible.value ? (closeSearch(), true) : false),
   presentation: () => void presentation.start(),
   print: () => void printDocument(),
-  save: () => void (saving.canSave.value ? saving.save() : props.filePath ? undefined : saving.saveAs()),
+  save: () => void (saving.canSave.value ? saving.save() : props.savePath ? undefined : saving.saveAs()),
   saveAs: () => void saving.saveAs(),
   setHandTool: (on) => { if (handTool.enabled.value !== on) handTool.toggle() },
   selectedText: contextMenu.selectedText,
@@ -859,7 +916,16 @@ usePdfReaderShortcuts(root, container, pdf, {
 })
 /** The option after `current` in `options` (the first when `current` is not among them). */
 /** For the commentary panels around the PDF (PdfReaderPage): the outline rows and the one the current page is in. */
-defineExpose({ outlineNodes: outline.nodes, activeOutlineNodeId: outline.activeNodeId })
+/** Go to a page of the document already opened here; one still loading goes there once it is in. False before the first open. */
+function showPage(page: number): boolean {
+  if (!firstOpenDone) return false
+  if (pdf.placed.value) {
+    pdf.jumpHistory.pushCurrentPosition()
+    pdf.goToPage(page)
+  } else pdf.eventBus.on('documentinit', () => pdf.goToPage(page), { once: true })
+  return true
+}
+defineExpose({ showPage, outlineNodes: outline.nodes, activeOutlineNodeId: outline.activeNodeId })
 /**
  * The text book's line of the page shown, when the PDF's outline runs parallel to the book's TOC there: the page's
  * bookmark with its neighbours (outline order) looked up in Core; else null.
@@ -898,11 +964,11 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       @toggle-commentary="emit('toggleCommentary', $event)"
       :shown-book-line="shownBookLine"
       :file-path="filePath ?? null"
-      :page-number="pdf.pageNumber.value"
-      :page-count="pdf.pageCount.value"
-      :page-label="pdf.pageLabels.value ? pdf.pageLabel(pdf.pageNumber.value) : null"
-      :scale="pdf.scale.value"
-      :preset="pdf.preset.value"
+      :page-number="pdf.toolbarPlace.value.pageNumber"
+      :page-count="pdf.toolbarPlace.value.pageCount"
+      :page-label="pdf.toolbarPlace.value.pageLabel"
+      :scale="pdf.toolbarPlace.value.scale"
+      :preset="pdf.toolbarPlace.value.preset"
       :search-visible="searchVisible"
       :hand-tool="handTool.enabled.value"
       :edit-visible="editBarVisible"
@@ -996,7 +1062,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
           @select="onThumbnailSelect"
         />
     </ReaderSideBar>
-    <div ref="bodyEl" class="pdf-reader-body" tabindex="-1">
+    <div ref="bodyEl" class="pdf-reader-body" tabindex="-1" :inert="isHeldByCompress">
       <PdfEditToolbar v-if="editBarVisible" ref="editBar" :editing="editing" :regions="regionTools" />
       <PdfEditDialogs :managers="pdf.editManagers" :scroller="pdf.viewer.value?.container ?? null" />
       <PdfNotesOverlay :notes="notes" :area="root" />
@@ -1013,6 +1079,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
         :open-commentary-slots="[]"
         mode="content"
         :query="query"
+        :search-options="searchOptions"
         @close="closeSearch"
         @query-change="onQueryChange"
         @next="docSearch.step('forward')"
@@ -1064,6 +1131,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       @cancel="pdf.passwordRequest.value?.cancel()"
     />
     <AlertDialog v-if="pdf.scriptAlerts.value.length" :message="pdf.scriptAlerts.value[0]!" @close="pdf.scriptAlerts.value = pdf.scriptAlerts.value.slice(1)" />
+    <PdfReadOnlyDialog v-if="saving.readOnlyPrompt.isOpen.value" @choose="saving.readOnlyPrompt.answer" />
     <PdfPrintChoiceDialog v-if="printChoiceOpen" :can-save="saving.canSave.value" @choose="onPrintChoice" />
     <PdfPropertiesDialog
       v-if="showProperties && pdf.pdfDocument.value"
@@ -1072,7 +1140,6 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       :file-path="filePath ?? null"
       @close="showProperties = false"
     />
-    <PdfCompressDialog v-if="compressPaths" :paths="compressPaths" @close="onCompressClosed" />
     <ConfirmDialog
       v-if="draft.offer.value"
       :title="t('pdfReader.draft.title')"
@@ -1090,7 +1157,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       ref="organizerWindow"
       :document="pdf.pdfDocument.value"
       :file-name="fileName ?? null"
-      :file-path="filePath ?? null"
+      :file-path="savePath ?? null"
       :stage-edits="saving.withEditsStaged"
       @close="organizerOpen = false"
       @dirty="organizerDirty = $event"

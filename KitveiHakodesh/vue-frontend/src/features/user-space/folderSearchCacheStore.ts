@@ -2,7 +2,7 @@ import { idbGet, idbSet, idbDelete, idbDeleteByPrefix, idbListEntriesWithPrefix,
 import { withSharedLock } from '@/webview-host/sharedData'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import type { FolderSearchChunk, FolderSnippetAnswer } from './folderSearchResults'
-import type { FolderChangeMarker, FolderTextSearchScope, HebrewBooksDtSearchConfig } from '@/webview-host/bridge'
+import type { FolderChangeMarker, FolderTextSearchScope, HebrewBooksDtSearchRequest } from '@/webview-host/bridge'
 
 /**
  * The computer-folder search's results kept in IndexedDB (the library search's cache model, searchCacheStore), BY SEARCH: the same
@@ -36,10 +36,12 @@ export interface FolderSearchDescription {
   /** Common Hebrew OCR misreadings matched too (HebrewBooks search). */
   ocrVariants?: boolean
   /** Searched through the user's DT search (hbsearch.exe), not our index: its own entry, never a focus source of ours. */
-  dt?: HebrewBooksDtSearchConfig
+  dt?: HebrewBooksDtSearchRequest
   /** The scope the results were searched in, and the scopes read in full (a widened filter searches only what is new). */
   folders: string[]
   skipped: string[]
+  /** `folders` are files picked by name (@): searched together, not one by one. */
+  together?: boolean
   searched: FolderTextSearchScope[]
 }
 
@@ -64,17 +66,18 @@ export interface FolderSearchCacheMeta {
   marker: FolderChangeMarker | null
   /** The part of the search the folder indexes answered: its folders, and what their indexes held then (`folderIndexStamp`; '' = not
    *  known, the search was cut short before it said). Those hits stay as they are while the stamp is the same, and are searched again when
-   *  it is not. Null when no index took part. */
-  indexed: { folders: string[]; stamp: string } | null
+   *  it is not. Null when no index took part. `catalogStamp`: the same for the library's index, which answers the catalog folders
+   *  (absent = none, '' = not known), and `matcher` marks their rows. */
+  indexed: { folders: string[]; stamp: string; catalogStamp?: string; matcher?: Uint8Array | null } | null
   /** Files read again since (changed or removed): from which chunk on their hits are current (see FolderSearchResults). */
   superseded: { paths: string[]; from: number[] }
   search: FolderSearchDescription
 }
 
 /** The identity of a search: the same query read the same way finds the same hits. */
-export function folderSearchKey(sent: string, maxWordDistance: number, requireOrdered: boolean, ocrVariants = false, dt?: HebrewBooksDtSearchConfig): string {
+export function folderSearchKey(sent: string, maxWordDistance: number, requireOrdered: boolean, ocrVariants = false, dt?: HebrewBooksDtSearchRequest): string {
   // a DT search's hits are its exe's and library's: another library is another search
-  return `${dt ? `dt|${dt.exePath}|${dt.dataRoot}|` : ''}${maxWordDistance}|${requireOrdered ? 1 : 0}|${ocrVariants ? 'ocr|' : ''}${sent.trim()}`
+  return `${dt ? `dt|${dt.exePath}|${dt.dataRoot}|${JSON.stringify(dt.switches)}|` : ''}${maxWordDistance}|${requireOrdered ? 1 : 0}|${ocrVariants ? 'ocr|' : ''}${sent.trim()}`
 }
 
 function hashOf(key: string): string {
@@ -153,11 +156,11 @@ function writeMeta(meta: FolderSearchCacheMeta): void {
 }
 
 /** A NEW search for the tab: a stored search of the same key goes (its chunks too), the new entry starts empty. `indexedFolders`: the ones
- *  the folder indexes answer (their stamp comes with the first hits). */
-export async function beginFolderSearchCache(tabId: string, search: FolderSearchDescription, marker: FolderChangeMarker | null, indexedFolders: string[] = []): Promise<void> {
+ *  the folder indexes answer (their stamp comes with the hits); null = no index takes part, the library's neither. */
+export async function beginFolderSearchCache(tabId: string, search: FolderSearchDescription, marker: FolderChangeMarker | null, indexedFolders: string[] | null = null): Promise<void> {
   const key = folderSearchKey(search.sent, search.maxWordDistance, search.requireOrdered, search.ocrVariants, search.dt)
   const old = await idbGet<FolderSearchCacheMeta>(metaKey(hashOf(key)))
-  const meta: FolderSearchCacheMeta = { id: await nextId(), key, rev: 0, chunks: 0, complete: false, donePrefix: 0, donePrefixPath: '', filesFailed: false, focused: false, marker, indexed: indexedFolders.length ? { folders: [...indexedFolders], stamp: '' } : null, superseded: { paths: [], from: [] }, search }
+  const meta: FolderSearchCacheMeta = { id: await nextId(), key, rev: 0, chunks: 0, complete: false, donePrefix: 0, donePrefixPath: '', filesFailed: false, focused: false, marker, indexed: indexedFolders ? { folders: [...indexedFolders], stamp: '' } : null, superseded: { paths: [], from: [] }, search }
   active.set(tabId, meta)
   const tabPointer = tabKey(tabId)
   enqueue(async () => {

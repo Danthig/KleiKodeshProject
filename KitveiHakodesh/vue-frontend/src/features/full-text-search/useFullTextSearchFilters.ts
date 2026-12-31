@@ -1,17 +1,15 @@
 import { t } from '@/i18n'
-import { searchResultOpensNewTab } from '@/composables/useOpenInNewTab'
+import { useOpenSearchResult } from '@/composables/useOpenSearchResult'
 import { computed, ref, shallowRef, watch } from 'vue'
-import { filterBooksBySelection, getLinePosition, type BookSelectionRule, type BookCategoryChain } from '@/webview-host/seforimApi'
+import { filterBooksBySelection, type BookSelectionRule, type BookCategoryChain } from '@/webview-host/seforimApi'
 import { usePaneNavigation } from '@/composables/usePaneNavigation'
 import { useIsInNavSidePanel } from '@/layout/useNavSidePanel'
-import { useTabStore } from '@/stores/tabStore'
 import { useCatalogFilter } from './useCatalogFilter'
 import { searchBookTitleIds } from '../book-catalog/bookTitleSearch'
 import type { FullTextSearchResult } from './fullTextSearchTypes'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { bookTitleOf } from './fullTextSearchReferences'
-import { hitPlaceOf } from './hitPlace'
-import { sourceBookOf, sourceLineOf } from './noteIds'
+import { bookHitDestination } from './bookHitDestination'
+import { sourceBookOf } from './noteIds'
 import type { CategoryNode } from '../book-catalog/bookCatalogTree'
 
 // ── Query parsing ─────────────────────────────────────────────────────────────
@@ -53,9 +51,9 @@ export function useFullTextSearchFilters(
   maxWordDistance: () => number = () => Number.MAX_SAFE_INTEGER,
 ) {
   const paneNavigation = usePaneNavigation()
-  const tabStore = useTabStore()
   const settings = useSettingsStore()
   const inSidePanel = useIsInNavSidePanel()
+  const { placeFor, openSearchResult } = useOpenSearchResult()
 
   const searchQuery = ref('')
   const isFilterOpen = ref(false)
@@ -457,63 +455,31 @@ export function useFullTextSearchFilters(
     paneNavigation.updateActiveTab({ title: t('fullTextSearch.tabTitle') })
   }
 
-  async function handleResultClick(result: FullTextSearchResult, openInNewTab = false) {
-    // The search bar's toggle picks a plain click's tab, Ctrl/middle-click the other (searchResultOpensNewTab) - in the side
-    // panel too, where the current tab is the main area's active tab (openTargetTabId).
-    openInNewTab = searchResultOpensNewTab(openInNewTab)
+  /** Opens the hit. Returns whether the focus goes back to the results: they stay beside it (side panel, split view), and no question is on screen. */
+  async function handleResultClick(result: FullTextSearchResult, openInNewTab = false): Promise<boolean> {
+    // In the side panel the current tab is the main area's active tab (openTargetTabId).
+    const openPlace = placeFor(openInNewTab)
+    const staysInResults = inSidePanel || openPlace === 'split'
     try {
       // In place, the tab to navigate is the one active NOW: the lookup below awaits,
       // and the active tab may change during that await (same reasoning as AddressBar).
-      const title = bookTitleOf({ ...result, bookId: sourceBookOf(result.bookId) })  // a note opens its source book
       const tabIdAtClick = paneNavigation.openTargetTabId
 
-      // A footnote hit (issue #13) opens its SOURCE line, where the viewer shows the note.
-      const [position, place] = await Promise.all([getLinePosition(sourceLineOf(result.lineId)), hitPlaceOf(result)])
-      const lineIndex = position?.lineIndex
-      const bookId = position?.bookId
+      const destination = await bookHitDestination(result, {
+        query: executedQuery(), matchedTermsOf, maxWordDistance: maxWordDistance(),
+        requireOrdered: settings.searchRequireOrdered, keepFocus: staysInResults,
+      })
       // Nothing opens for a hit whose line cannot be found (a stale index entry).
-      if (lineIndex == null || bookId == null) return
-      const matchedTerms = matchedTermsOf(result)
-      const destination = {
-        title,
-        route: '/book-view' as const,
-        bookId,
-        openTocLineIndex: lineIndex,
-        openNoteIndex: place.noteIndex ?? undefined,  // a match in a footnote pops its note open
-        searchHighlightLineIndex: lineIndex,
-        // The book view's search bar opens with the words this hit actually matched (a
-        // spelling variant or expansion, in mark order), not the typed query, which may not
-        // occur in the book at all. Read with this search's word distance and order.
-        // An OR query keeps its own text: its matched words joined would turn into an AND.
-        searchHighlightQuery: matchedTerms.length && !executedQuery().includes('|')
-          ? matchedTerms.join(' ')
-          : executedQuery(),
-        searchHighlightMaxWordDistance: maxWordDistance(),
-        searchHighlightRequireOrdered: settings.searchRequireOrdered,
-        searchHighlightKeepFocus: inSidePanel || undefined,
-        // The snippet's first marked word, in the line's raw text: the view lands there.
-        searchHighlightOffset: place.marks?.[0],
-        // The snippet's marked words: the opened line marks just these, as the snippet did.
-        searchHighlightMarks: place.marks,
-        // Use the concrete matched terms from FtsLib (includes fuzzy/wildcard expansions)
-        // rather than splitting the raw query, so the book view highlights the actual
-        // words that appeared in the line.
-        searchHighlightTerms: matchedTerms.length
-          ? matchedTerms
-          : executedQuery().trim().split(/\s+/).filter(Boolean),
-      }
+      if (!destination) return staysInResults
       // A new tab is opened only NOW, complete with its book and line: a tab opened
       // before the lookup was a book view with no book — mounted once empty, then
       // again for the book — and stayed an empty tab for good when the lookup found
       // nothing.
-      if (openInNewTab) paneNavigation.openTab(destination)
-      // The nonce remounts the book view when the target tab already shows THIS book (a
-      // result opened from the side panel beside it): same tab, same book id, so without it
-      // the view never re-reads the line to land on.
-      else tabStore.updateTab(tabIdAtClick, { ...destination, navNonce: tabStore.nextNavNonce() })
+      return openSearchResult(openPlace, destination, { targetTabId: tabIdAtClick }) && staysInResults
     } catch (err) {
       console.error('[useFullTextSearchFilters] failed to open result:', err)
     }
+    return staysInResults
   }
 
   return {

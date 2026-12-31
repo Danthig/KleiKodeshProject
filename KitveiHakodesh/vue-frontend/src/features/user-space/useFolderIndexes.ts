@@ -1,6 +1,6 @@
 import { onScopeDispose, shallowRef, watch } from 'vue'
 import {
-  folderIndexAdd, folderIndexRemove, folderIndexStatus, folderIndexStatusStream, type FolderIndexLocationKind, type FolderIndexState,
+  folderIndexAdd, folderIndexRemove, folderIndexReset, folderIndexSetPaused, folderIndexStatus, folderIndexStatusStream, type FolderIndexLocationKind, type FolderIndexState,
 } from '@/webview-host/bridge'
 import { logError } from '@/utils/errorLog'
 import { isSameOrUnder } from './folderSearchScope'
@@ -15,16 +15,19 @@ const indexes = shallowRef<FolderIndexState[]>([])
 const loaded = shallowRef(false)
 let users = 0
 let streamAbort: AbortController | null = null
-let statusLoaded: Promise<void> | null = null
+let statusLoaded: Promise<boolean> | null = null
 
-async function refreshStatus(): Promise<void> {
+/** False when the status could not be read (the last known one stays). */
+async function refreshStatus(): Promise<boolean> {
   try {
     indexes.value = (await folderIndexStatus()).indexes
     loaded.value = true
+    return true
   } catch (e) {
     logError('folder indexes: status', e)
     // not known yet (e.g. the service was still starting): the next search asks again instead of searching without the indexes
     statusLoaded = null
+    return false
   }
 }
 
@@ -33,9 +36,10 @@ const isBuilding = (s: FolderIndexState) => s.phase === 'opening' || s.phase ===
 const isBusy = (s: FolderIndexState) => isBuilding(s) || s.pdfsWaitingForText > 0
 
 /** Reads the status, and follows the stream when an index is busy and no follow runs. */
-async function refreshAndFollow(): Promise<void> {
-  await refreshStatus()
+async function refreshAndFollow(): Promise<boolean> {
+  const read = await refreshStatus()
   if (users > 0 && !streamAbort && indexes.value.some(isBusy)) followStatus()
+  return read
 }
 
 /** Follows the status stream until no index builds (the service ends it); a newer follow replaces the running one. */
@@ -114,8 +118,30 @@ export function useFolderIndexes() {
     return result
   }
 
-  /** Reads the status again (and follows a busy index): for work the page did not start, e.g. a downloaded book being indexed. */
+  /** Pauses or resumes a folder's index (kept across restarts); the status follows. Throws when it could not be done. */
+  async function setPaused(folder: string, paused: boolean) {
+    try {
+      if (!(await folderIndexSetPaused(folder, paused))) throw new Error(`no index holds ${folder}`)
+    } finally {
+      await refreshAndFollow()
+    }
+  }
+
+  /** Deletes a place's indexes and builds them again in the background; the status follows. Throws what went wrong. */
+  async function reset(location: FolderIndexLocationKind) {
+    try {
+      const error = await folderIndexReset(location)
+      if (error) throw new Error(error)
+    } finally {
+      await refreshAndFollow()
+    }
+  }
+
+  /** Waits until the status was read (a failed read is tried again by the next call). */
+  const ensureLoaded = () => (statusLoaded ??= refreshStatus())
+
+  /** Reads the status again (and follows a busy index): for work the page did not start, e.g. a downloaded book being indexed. False when it could not be read. */
   const refresh = () => refreshAndFollow()
 
-  return { indexes, loaded, add, remove, refresh, isBuilding }
+  return { indexes, loaded, ensureLoaded, add, remove, setPaused, reset, refresh, isBuilding }
 }

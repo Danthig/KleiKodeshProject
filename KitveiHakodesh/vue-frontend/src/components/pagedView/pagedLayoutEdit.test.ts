@@ -26,7 +26,6 @@ function setUp(paragraphs: Paragraph[]) {
     stylesheet: '',
     isRightToLeft: false,
     sections: [],
-    anchors: [],
     weights: new Int32Array(doc.length).fill(50),
     renderBlocks: async (first, count) => doc.slice(first, first + count).map((h, i) => ({ index: first + i, html: h })),
   }
@@ -34,6 +33,8 @@ function setUp(paragraphs: Paragraph[]) {
   const measurer = {
     measured: new Array(6).fill(0) as number[],
     measuredColumns: new Array(6).fill(0) as number[],
+    // (a page never begins inside a paragraph here)
+    isStandingAt: () => false,
     measure(_geometry: unknown, _sections: unknown, start: PageStart, items: { index: number; html: string }[], isEnd: boolean): MeasuredPass {
       const starts: PageStart[] = [{ block: start.block, offset: 0, y0: 0 }]
       let used = 0
@@ -54,11 +55,11 @@ function setUp(paragraphs: Paragraph[]) {
   } as unknown as PagedMeasurer
   const cache = new PagedBlockCache(source)
   const layout = new PagedLayout(source, cache, measurer)
-  return { doc, cache, layout, measuredBlocks }
+  return { doc, source, cache, layout, measuredBlocks }
 }
 
 async function layOutWhole(layout: PagedLayout) {
-  ;(await layout.planIsland(0))?.()
+  ;(await layout.planStart())?.()
   for (;;) {
     const first = layout.regions[0]
     if (first?.kind !== 'run' || first.run.next === null) break
@@ -125,7 +126,7 @@ describe('PagedLayout: a changed paragraph is laid out again only until its page
     cache.dropRange(changed, changed)
     const change = await layout.planBlocksChanged(changed, changed, changed, { block: 40, offset: 0, y0: 0 }, () => true, false)
     change!()
-    expect(layout.regions.length).toBeGreaterThan(1)                     // the old behaviour: a gap left to the pump
+    expect(layout.regions.length).toBeGreaterThan(1)                     // the kept pages stand beside the new ones; the layout goes on from the new to them
   })
 
   it('keep-with-next: the paragraph before a grown paragraph goes to the next page with it', async () => {
@@ -144,5 +145,43 @@ describe('PagedLayout: a changed paragraph is laid out again only until its page
     expect(starts).toContain(kept)                                      // the kept paragraph starts the next page with it
     expect(starts).not.toContain(grown)
     expect(starts).toEqual(await expectedStarts(paragraphs))
+  })
+})
+
+/** The blocks an edit changed weigh what their text is long once they are laid out, in place or not; the others keep the index's weight. */
+describe('PagedLayout: the weights after an edit', () => {
+  const text = (length: number) => `<p data-lines="1">${'x'.repeat(length - 1)}&amp;</p>`
+  /** Without what each block adds beside its text. */
+  const textWeight = (layout: PagedLayout, first: number, end = first + 1) => layout.weight(first, end) - (end - first) * 40
+  it('two blocks pasted, a paragraph typed into and one changed in place: each its own', async () => {
+    const { doc, cache, layout } = setUp(pattern(200))
+    await layOutWhole(layout)
+    doc.splice(100, 1, text(7), text(900))
+    cache.splice(100, 100, 101, {})
+    layout.blocksEdited(100, 100, 101)
+    layout.refreshBlockCount()
+    ;(await layout.planBlocksChanged(100, 100, 101, { block: 130, offset: 0, y0: 0 }, () => true, false))!()
+    expect([99, 100, 101, 102].map((block) => textWeight(layout, block))).toEqual([50, 7, 900, 50])
+    doc[60] = text(400)
+    doc[62] = text(300)
+    for (const block of [60, 62]) cache.dropRange(block, block)
+    layout.blocksEdited(60, 60, 60)
+    layout.blocksChangedInPlace([62, 62])
+    ;(await layout.planBlocksChanged(60, 62, 62, { block: 130, offset: 0, y0: 0 }, () => true, true))!()
+    expect([59, 60, 61, 62, 63].map((block) => textWeight(layout, block))).toEqual([50, 400, 1, 300, 50])
+  })
+  it('new endnotes weigh their estimate, not the last paragraph', () => {
+    const { layout, source } = setUp(pattern(100))
+    const weights = new Int32Array(100).fill(10)
+    weights[99] = 3_000
+    let count = 103
+    Object.assign(source, { weights, weightPast: 240, weighedBlockCount: () => 100, knownBlockCount: () => count })
+    layout.refreshBlockCount()
+    expect(textWeight(layout, 100, 103)).toBe(720)
+    count = 104
+    layout.blocksEdited(99, 102, 103)
+    layout.refreshBlockCount()
+    expect(textWeight(layout, 99)).toBe(3_000)
+    expect(textWeight(layout, 100, 104)).toBe(960)
   })
 })
