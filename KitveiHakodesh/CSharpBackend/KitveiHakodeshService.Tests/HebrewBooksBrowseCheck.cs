@@ -71,6 +71,32 @@ internal static class HebrewBooksBrowseCheck
             title.Value = "התקשרות No. 23 Kislev 5763";
             author.Value = "מחבר אחר";
             insert.ExecuteNonQuery();
+
+            string[] partTitles =
+            [
+                "ספר לדוגמה",
+                "ספר לדוגמה - חלק א",
+                "ספר לדוגמה - חלק ב - מהדורה מתוקנת",
+                "ספר לדוגמה Vol.1",
+                "ספר לדוגמה מהדורה חדשה",
+                "ספר לדוגמה חלק ג",
+            ];
+            string[] partAuthors =
+            [
+                "מחבר א",
+                "מחבר א",
+                "מחבר א",
+                "מחבר א",
+                "מחבר א",
+                "מחבר אחר",
+            ];
+            for (int i = 0; i < partTitles.Length; i++)
+            {
+                id.Value = 24 + i;
+                title.Value = partTitles[i];
+                author.Value = partAuthors[i];
+                insert.ExecuteNonQuery();
+            }
         }
 
         HebrewBooksCatalogDbQueries.BuildSearchIndex(path);
@@ -80,6 +106,14 @@ internal static class HebrewBooksBrowseCheck
         Check(group is not null, "catalog browse groups all 22 numbered issues by title and author");
         Check(group?.Select(book => book.Id).Distinct().Count() == 22, "periodical group contains each issue exactly once");
         Check(group?.All(book => book.Author == "צעירי אגודת חב״ד באה״ק") == true, "periodical grouping does not include a different author");
+
+        var partGroup = page.Books.Select(book => book.GroupBooks)
+            .FirstOrDefault(books => books?.Count == 4);
+        Check(partGroup?.Select(book => book.Id).Order().SequenceEqual([24, 25, 26, 27]) == true,
+            "part and volume markers group by unchanged title base and author");
+        Check(partGroup?.Select(book => book.Title).Order(StringComparer.Ordinal)
+            .SequenceEqual(["ספר לדוגמה", "ספר לדוגמה - חלק א", "ספר לדוגמה - חלק ב - מהדורה מתוקנת", "ספר לדוגמה Vol.1"]) == true,
+            "grouped books retain their original catalog titles");
     }
 
     private static void CheckGroupRootAvailability()

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Data.Sqlite;
 using KitveiHakodesh.Core.Common;
@@ -140,9 +141,14 @@ namespace KitveiHakodesh.Core.HebrewBooks
         private const string SelectBooksByTitleAuthorSql =
             "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
             + " FROM hebrewBooks h JOIN " + OrderTable + " o ON o.id = h.id"
-            + " WHERE (trim(h.title) = trim(@title) COLLATE NOCASE"
-            + " OR trim(h.title) LIKE @titlePattern ESCAPE '\\' COLLATE NOCASE)"
-            + " AND trim(h.author) = trim(@author) COLLATE NOCASE"
+            + " WHERE trim(h.author) = trim(@author) COLLATE NOCASE"
+            + " AND (trim(h.title) = trim(@title) COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @issuePattern ESCAPE '\\' COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @hebrewPartPattern ESCAPE '\\' COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @hebrewVolumePattern ESCAPE '\\' COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @englishPartPattern ESCAPE '\\' COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @englishVolumePattern ESCAPE '\\' COLLATE NOCASE"
+            + " OR trim(h.title) LIKE @englishVolumeWordPattern ESCAPE '\\' COLLATE NOCASE)"
             + " ORDER BY o.rank";
 
         private const string CreateTitleAuthorIndexSql =
@@ -636,7 +642,12 @@ namespace KitveiHakodesh.Core.HebrewBooks
             using var lookup = connection.CreateCommand();
             lookup.CommandText = SelectBooksByTitleAuthorSql;
             var titleParameter = lookup.Parameters.Add("@title", SqliteType.Text);
-            var titlePatternParameter = lookup.Parameters.Add("@titlePattern", SqliteType.Text);
+            var issuePatternParameter = lookup.Parameters.Add("@issuePattern", SqliteType.Text);
+            var hebrewPartPatternParameter = lookup.Parameters.Add("@hebrewPartPattern", SqliteType.Text);
+            var hebrewVolumePatternParameter = lookup.Parameters.Add("@hebrewVolumePattern", SqliteType.Text);
+            var englishPartPatternParameter = lookup.Parameters.Add("@englishPartPattern", SqliteType.Text);
+            var englishVolumePatternParameter = lookup.Parameters.Add("@englishVolumePattern", SqliteType.Text);
+            var englishVolumeWordPatternParameter = lookup.Parameters.Add("@englishVolumeWordPattern", SqliteType.Text);
             var authorParameter = lookup.Parameters.Add("@author", SqliteType.Text);
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -651,8 +662,14 @@ namespace KitveiHakodesh.Core.HebrewBooks
                     + author.Length.ToString(CultureInfo.InvariantCulture) + ":" + author;
                 if (!visited.Add(key)) continue;
 
-                titleParameter.Value = title;
-                titlePatternParameter.Value = EscapeLike(groupTitle) + " No. %";
+                string escapedGroupTitle = EscapeLike(groupTitle);
+                titleParameter.Value = groupTitle;
+                issuePatternParameter.Value = escapedGroupTitle + "%No. %";
+                hebrewPartPatternParameter.Value = escapedGroupTitle + "%חלק %";
+                hebrewVolumePatternParameter.Value = escapedGroupTitle + "%כרך %";
+                englishPartPatternParameter.Value = escapedGroupTitle + "%Part%";
+                englishVolumePatternParameter.Value = escapedGroupTitle + "%Vol.%";
+                englishVolumeWordPatternParameter.Value = escapedGroupTitle + "%Volume%";
                 authorParameter.Value = author;
                 var group = new List<HebrewBook>();
                 using (var reader = lookup.ExecuteReader())
@@ -679,10 +696,21 @@ namespace KitveiHakodesh.Core.HebrewBooks
 
         private static string GroupTitle(string title)
         {
-            // HebrewBooks prefixes periodical issue details with "No."; group by the series title.
-            int issueMarker = title.IndexOf(" No.", StringComparison.OrdinalIgnoreCase);
-            return issueMarker > 0 ? title[..issueMarker].TrimEnd() : title;
+            Match suffix = GroupedTitleSuffixRegex.Match(title);
+            return suffix.Success
+                ? title[..suffix.Index].TrimEnd(' ', '-', '–', '—', ':', ',', '(', '[')
+                : title;
         }
+
+        private static readonly Regex GroupedTitleSuffixRegex = new(
+            @"(?:\s+|[-–—:,(\[]\s*)(?:No\.?|חלק|כרך|parts?|vol(?:ume)?\.?)\s*"
+            + @"(?=(?:\d+(?:[-–]\d+)?|[א-ת]{1,3}[׳״']?|[a-z]{1,2}|"
+            + @"ראשון|שני|שלישי|רביעי|חמישי|שישי|שביעי|שמיני|תשיעי|עשירי|"
+            + @"one|two|three|four|five|six|seven|eight|nine|ten|"
+            + @"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+            + @"i{1,3}|iv|v|vi{0,3}|ix|x)(?:$|\s|[\p{P}]))"
+            + @".*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static string EscapeLike(string value) =>
             value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
