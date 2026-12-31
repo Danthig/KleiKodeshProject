@@ -1,26 +1,20 @@
-# Builds and publishes a release: Gemini picks the version bump and writes the notes,
+# Builds and publishes the current stable upstream version; Gemini writes the notes,
 # Build/build.ps1 builds the setup exe (notes built in) and the portable zip.
 # Start it from the Actions tab, with Build/build.bat (option 1), or:
-#   gh workflow run release.yml -f bump=minor     (major / minor / patch; default patch)
-# Gemini still writes the notes; it only decides the bump in the automatic weekly run.
+#   gh workflow run release.yml
 # Test run (everything, including Gemini, but nothing is published; the setup, the
 # portable zip and the release text are kept as run artifacts):
 #   gh workflow run release.yml -f test=true
 #
-# Also checks daily and releases by itself when the last release is a week old and
-# there are new commits - never on Shabbat / Yom Tov, the day before, or the night after.
+# Checks weekly for a new stable upstream release and builds that exact version once.
+# Scheduled releases never bump the fork's version independently.
 name: Release
 
 on:
   schedule:
-    - cron: "0 9 * * *"     # ~11:00-12:00 Israel; the gate job decides
+    - cron: "0 9 * * 1"     # Monday; the gate skips when upstream has no new version
   workflow_dispatch:
     inputs:
-      bump:
-        description: Version bump (major = first number, minor = second, patch = third). Only the automatic weekly run lets Gemini decide.
-        type: choice
-        options: [patch, minor, major]
-        default: patch
       test:
         description: Test run - build everything, publish nothing (files kept as artifacts)
         type: boolean
@@ -39,31 +33,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Manual run: always go. Scheduled run: only on a permitted day, and only when there
-  # is something new to release.
+  # Every build uses the latest stable version tag from the source repository.
   gate:
     runs-on: ubuntu-latest
     outputs:
       go: ${{ steps.check.outputs.go }}
-      renew: ${{ steps.check.outputs.renew }}
-      last: ${{ steps.check.outputs.last }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
+          TEST_RUN: ${{ inputs.test == true }}
         run: |
           set -euo pipefail
           go() { echo "go=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
-          last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --exclude-drafts --json tagName,publishedAt --jq '[.[] | select(.tagName | test("^v[0-9]+([.][0-9]+)+$"))] | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | last')   # highest version, not newest date
-          tag=$(jq -r .tagName <<<"$last")
-          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
-            echo "No stable release in this fork; using the official repository's latest release as the base."
-            last=$(gh release view --repo KleiKodesh/KleiKodeshProject --json tagName,publishedAt)
-            tag=$(jq -r .tagName <<<"$last")
+          tag=$(gh api repos/KleiKodesh/KleiKodeshProject/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+([.][0-9]+)+$ ]]; then
+            echo "::error::The source repository has no stable version tag (received '$tag')."
+            exit 1
           fi
-          echo "last=$tag" >> "$GITHUB_OUTPUT"
-          if [ "$SCHEDULED" != true ]; then go true "manual run"; fi
+          version=${tag#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$TEST_RUN" != true ]; then go false "$tag already exists in this fork"; fi
+          fi
+          if [ "$SCHEDULED" != true ]; then go true "manual run for upstream $tag"; fi
 
           # Israel date. Friday = erev Shabbat, Saturday = Shabbat + motzaei Shabbat.
           export TZ=Asia/Jerusalem
@@ -76,39 +72,26 @@ jobs:
             || go false "hebcal unreachable - not releasing"
           if [ -n "$yt" ]; then go false "Yom Tov / erev Yom Tov ($yt) - not releasing"; fi
 
-          age=$(( ( $(date +%s) - $(date -d "$(jq -r .publishedAt <<<"$last")" +%s) ) / 86400 ))
-          new=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag...${{ github.sha }}" --jq .ahead_by)
-          # Every build signs the add-in with a fresh 5-year certificate. 60 days before
-          # the last release's expires, release again (patch, no Gemini) even with no
-          # new commits.
-          if [ "$age" -ge $(( 5 * 365 - 60 )) ]; then
-            echo "renew=true" >> "$GITHUB_OUTPUT"
-            go true "$tag signing certificate expires soon ($age days old) - renewal release"
-          fi
-          if [ "$new" -eq 0 ]; then go false "no commits since $tag"; fi
-          if [ "$age" -lt 7 ]; then go false "$tag is only $age day(s) old"; fi
-          go true "$new new commit(s) since $tag ($age days)"
+          go true "upstream $tag is not published in this fork"
 
-  # Gemini on a cheap Linux runner: the version bump and release-notes.json.
+  # Gemini on a cheap Linux runner writes release-notes.json.
   # No notes = no release.
   plan:
     needs: gate
-    if: needs.gate.outputs.go == 'true' && needs.gate.outputs.renew != 'true' && inputs.release_notes == ''
-    # A test run still builds when Gemini is down (patch version, no notes).
+    if: needs.gate.outputs.go == 'true' && inputs.release_notes == ''
+    # A test run still builds when Gemini is down (no notes).
     continue-on-error: ${{ inputs.test == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-    outputs:
-      bump: ${{ steps.ai.outputs.bump }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0          # the notes read the log since the last tag
       - name: Fetch release notes backfill (git notes)
         run: git fetch origin refs/notes/release:refs/notes/release || true
-      - name: Gemini - version bump + release notes
+      - name: Gemini - release notes
         id: ai
         if: ${{ inputs.test != true || env.GEMINI_API_KEY != '' }}
         shell: pwsh
@@ -168,8 +151,7 @@ jobs:
 
   release:
     needs: [gate, plan, oldest-webview2]
-    # A renewal release skips Gemini, so `plan` is skipped then.
-    if: always() && needs.gate.outputs.go == 'true' && needs.oldest-webview2.result == 'success' && (needs.plan.result == 'success' || needs.gate.outputs.renew == 'true' || inputs.test || inputs.release_notes != '')
+    if: always() && needs.gate.outputs.go == 'true' && needs.oldest-webview2.result == 'success' && (needs.plan.result == 'success' || inputs.test || inputs.release_notes != '')
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -211,7 +193,7 @@ jobs:
         run: ./Build/seal-dicta-key.ps1
 
       - uses: actions/download-artifact@v8
-        if: needs.gate.outputs.renew != 'true' && inputs.release_notes == ''
+        if: inputs.release_notes == ''
         continue-on-error: ${{ inputs.test == true }}   # no notes when Gemini was down
         with:
           name: release-notes
@@ -220,19 +202,9 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $last = '${{ needs.gate.outputs.last }}'.TrimStart('v')
-          # Manual run: the bump you chose. Scheduled run: Gemini's. Renewal: patch.
-          $bump = if ('${{ needs.gate.outputs.renew }}' -eq 'true') { 'patch' }
-                  elseif ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.bump }}' }
-                  else { '${{ needs.plan.outputs.bump }}' }
-          $v = [version]$last
-          $next = switch ($bump) {
-            'major' { "$($v.Major + 1).0.0" }
-            'minor' { "$($v.Major).$($v.Minor + 1).0" }
-            default { "$($v.Major).$($v.Minor).$($v.Build + 1)" }
-          }
-          "version=$next" >> $env:GITHUB_OUTPUT
-          Write-Host "v$last + $bump = v$next"
+          $version = '${{ needs.gate.outputs.version }}'
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Building upstream version v$version"
 
       - name: Build
         shell: pwsh
@@ -285,7 +257,7 @@ jobs:
           } elseif (Test-Path release-notes.json) {
             ./.github/scripts/notes-to-markdown.ps1 -Json release-notes.json -Out release-notes.md
           } else {
-            Set-Content release-notes.md 'Renewal release: the add-in signing certificate is renewed. No other changes.' -Encoding utf8
+            Set-Content release-notes.md 'Build of the official KleiKodesh source release.' -Encoding utf8
           }
 
       - name: Keep the files (test run)

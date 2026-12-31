@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   remind:
+    if: github.repository == 'KleiKodesh/KleiKodeshProject'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}

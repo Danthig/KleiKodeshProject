@@ -5,13 +5,13 @@ Browse and download Hebrew books from the HebrewBooks.org catalog with support f
 ## Files
 
 - `HebrewBooksPage.vue` — main catalog page with virtual scroller search
-- `HebrewBooksLibraryPage.vue` — local PDF library, alphabetically grouped beside the selected book
+- `HebrewBooksLibraryPage.vue` — alphabetized catalog with an offline-only reader and an explicit download action
 - `HebrewBooksListItem.vue` — individual book list row
 - `useHebrewBooks.ts` — catalog search, book opening, and download triggers
 - `hebrewBooksCatalog.ts` — catalog search engine and URL generation
-- `hebrewBooksLibrary.ts` — alphabetical grouping for the local library list
+- `hebrewBooksLibrary.ts` — alphabetical grouping for catalog windows and search results
 
-The local library page lists PDFs directly inside the HebrewBooks storage folder selected in Settings or on the page. It resolves HebrewBooks filenames to catalog titles, opens the selected file in the embedded PDF reader, and keeps the online catalog and HebrewBooks DT search as separate destinations.
+The library page reads the bundled catalog in 100-book title-ordered windows through `hbBrowse`; it does not load the full catalog into memory. Search uses the existing capped catalog search. The service marks books already present in the configured HebrewBooks folder or its beside-the-app cache as offline. Selecting one uses `openOfflineHbPdf` / `restoreHbPdf`, which never downloads. A missing book is offered through a separate button; only that button calls `fetchHbPdfUrl` and starts a download. The right third holds the catalog list and the left two thirds hold the selected offline PDF.
 
 ## How Books Open
 

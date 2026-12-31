@@ -485,6 +485,25 @@ async function servedPdfUrl(r: { handle?: string; path?: string }): Promise<stri
   return hosted?.url || null
 }
 
+/** Serve a HebrewBooks PDF only if it is already offline; never starts a download. */
+export async function openOfflineHbPdf(
+  bookId: string,
+  localFolder?: string,
+): Promise<{ url: string; path?: string } | null> {
+  const result = await serviceCall<{
+    handle?: string
+    path?: string
+    redownload?: boolean
+    error?: string
+    detail?: string
+  }>('restoreHbPdf', { bookId, localFolder: localFolder || '' })
+  if (result?.redownload) return null
+  if (result?.error) throw new Error(result.error)
+  const url = await servedPdfUrl(result)
+  if (url) return { url, path: result.path || undefined }
+  throw new Error(result?.detail || 'The offline HebrewBooks PDF could not be opened.')
+}
+
 /**
  * Restore a HebrewBooks PDF tab from a persisted book ID.
  * The service checks the local folder first, then its cache (no download). A miss returns
@@ -1282,6 +1301,21 @@ export function hbSearch(
   const args = { query, localFolder: localFolder || '', ...(limit !== undefined ? { limit } : {}) }
   return serviceCall<{ books: unknown[]; superseded?: boolean }>('hbSearch', args).catch((err) => ({
     error: err instanceof Error ? err.message : 'Search error',
+  }))
+}
+
+/** Read one title-ordered HebrewBooks catalog window without loading the whole catalog. */
+export function hbBrowse(
+  afterRank: number | null,
+  localFolder?: string,
+  limit = 100,
+): Promise<{ books?: unknown[]; nextRank?: number | null; error?: string }> {
+  return serviceCall<{ books?: unknown[]; nextRank?: number | null; error?: string }>('hbBrowse', {
+    afterRank,
+    localFolder: localFolder || '',
+    limit,
+  }).catch((err) => ({
+    error: err instanceof Error ? err.message : 'Catalog error',
   }))
 }
 

@@ -400,6 +400,24 @@ public sealed class HbSearchResult
     public bool Superseded { get; set; }
 }
 
+/// <summary>Args for <c>hbBrowse</c>, the title-ordered, windowed HebrewBooks catalog list.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class HbBrowseArgs
+{
+    public int? AfterRank { get; set; }
+    public int Limit { get; set; }
+    public string? LocalFolder { get; set; }
+}
+
+/// <summary>One window from <c>hbBrowse</c>. A null cursor means the catalog has ended.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class HbBrowseResult
+{
+    public List<HebrewBook> Books { get; set; } = new();
+    public int? NextRank { get; set; }
+    public string? Error { get; set; }
+}
+
 /// <summary>Args for <c>triggerHbDownload</c> / <c>restoreHbPdf</c> — download/serve a book's PDF
 /// entirely in the service. <c>AllowDownload</c> false = restore-only (report a miss instead of
 /// fetching), <c>IsOnline</c> false = skip the network attempt and report no-internet.</summary>

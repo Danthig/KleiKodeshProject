@@ -928,6 +928,13 @@ public sealed class Dispatcher(
                         MsgPack.Ser(result));
                 }
 
+                case "hbBrowse":
+                {
+                    var args = MsgPack.De<HbBrowseArgs>(req.Args);
+                    var result = hebrewBooks.Browse(args.AfterRank, args.LocalFolder, args.Limit, ct);
+                    return RpcResponse.Ok(MsgPack.Ser(result));
+                }
+
                 // Acquire a HebrewBooks PDF ENTIRELY in the service (HttpClient, no browser
                 // download interception) and hand back a GET /file capability handle. Lookup
                 // order = user's local folder → app cache → download. A missing book (server

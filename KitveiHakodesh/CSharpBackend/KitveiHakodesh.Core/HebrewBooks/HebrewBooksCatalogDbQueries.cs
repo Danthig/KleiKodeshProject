@@ -107,6 +107,16 @@ namespace KitveiHakodesh.Core.HebrewBooks
             + " FROM " + OrderTable + " o JOIN hebrewBooks h ON h.id = o.id"
             + " WHERE o.rank IN (SELECT value FROM json_each(@ranks)) ORDER BY o.rank";
 
+        private const string SelectCatalogPageSql =
+            "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
+            + " FROM " + OrderTable + " o JOIN hebrewBooks h ON h.id = o.id"
+            + " ORDER BY o.rank LIMIT @take";
+
+        private const string SelectCatalogPageAfterRankSql =
+            "SELECT o.rank, h.id, h.title, h.author, h.placeOfPublication, h.year, h.pageCount, h.categories"
+            + " FROM " + OrderTable + " o JOIN hebrewBooks h ON h.id = o.id"
+            + " WHERE o.rank > @afterRank ORDER BY o.rank LIMIT @take";
+
         private const string SelectSearchTextByRankSql =
             "SELECT o.rank, " + SearchTextExpression
             + " FROM " + OrderTable + " o JOIN hebrewBooks h ON h.id = o.id"
@@ -225,6 +235,54 @@ namespace KitveiHakodesh.Core.HebrewBooks
             }
 
             return books;
+        }
+
+        /// <summary>
+        /// Reads one title-ordered window of the bundled catalog. The cursor is the last rank
+        /// returned by the preceding window, so browsing never loads the full catalog.
+        /// </summary>
+        public (List<HebrewBook> Books, int? NextRank) Browse(int? afterRank, int limit = 100,
+            CancellationToken ct = default)
+        {
+            var books = new List<HebrewBook>();
+            if (!IsAvailable) return (books, null);
+
+            int pageSize = limit <= 0 ? 100 : Math.Min(limit, 200);
+            using var connection = SqliteConnectionFactory.OpenCorpusRead(_databasePath);
+            using var command = connection.CreateCommand();
+            command.CommandText = afterRank.HasValue ? SelectCatalogPageAfterRankSql : SelectCatalogPageSql;
+            if (afterRank.HasValue) command.Parameters.AddWithValue("@afterRank", afterRank.Value);
+            command.Parameters.AddWithValue("@take", pageSize + 1);
+
+            using var reader = command.ExecuteReader();
+            int? nextRank = null;
+            int readCount = 0;
+            int lastRank = 0;
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (readCount == pageSize)
+                {
+                    nextRank = lastRank;
+                    break;
+                }
+
+                int rank = reader.GetInt32(0);
+                books.Add(new HebrewBook
+                {
+                    Id = reader.GetInt32(1),
+                    Title = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                    Author = reader.IsDBNull(3) ? "" : reader.GetString(3),
+                    PrintingPlace = reader.IsDBNull(4) ? "" : reader.GetString(4),
+                    PrintingYear = reader.IsDBNull(5) ? "" : reader.GetString(5),
+                    Pages = reader.IsDBNull(6) ? (int?)null : reader.GetInt32(6),
+                    Categories = reader.IsDBNull(7) ? "" : reader.GetString(7),
+                });
+                lastRank = rank;
+                readCount++;
+            }
+
+            return (books, nextRank);
         }
 
         /// <summary>

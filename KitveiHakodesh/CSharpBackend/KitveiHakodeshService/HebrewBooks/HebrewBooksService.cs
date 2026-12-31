@@ -172,11 +172,15 @@ public sealed class HebrewBooksService : IDisposable
 
         try
         {
-            return new HbSearchResult
+            var result = new HbSearchResult
             {
                 Books = _catalog.Search(query, localFolder, limit, ct,
                     quickSearch ? _quickSearchTypingSession : supersedePrevious ? _typingSession : null),
             };
+            foreach (var book in result.Books)
+                book.HasLocalFile = _downloader.IsOnDisk(
+                    book.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
+            return result;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -199,6 +203,21 @@ public sealed class HebrewBooksService : IDisposable
                 mine.Dispose();
             }
         }
+    }
+
+    /// <summary>Reads one title-ordered catalog window and marks books already in the user's
+    /// folder or the app's offline cache. It never downloads.</summary>
+    public HbBrowseResult Browse(int? afterRank, string? localFolder, int limit, CancellationToken ct)
+    {
+        if (_catalog is null)
+            return new HbBrowseResult { Error = "HebrewBooks catalog is not installed." };
+
+        var page = _catalog.Browse(afterRank, limit, ct);
+        foreach (var book in page.Books)
+            book.HasLocalFile = _downloader.IsOnDisk(
+                book.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), localFolder);
+
+        return new HbBrowseResult { Books = page.Books, NextRank = page.NextRank };
     }
 
     public async Task<HbAcquireResult> AcquireAsync(string bookId, string? localFolder, bool allowDownload, CancellationToken ct)
