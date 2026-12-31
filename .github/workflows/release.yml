@@ -2,7 +2,7 @@
 # Build/build.ps1 builds the setup exe (notes built in) and the portable zip.
 # Start it from the Actions tab, with Build/build.bat (option 1), or:
 #   gh workflow run release.yml
-# Test run (everything, including Gemini, but nothing is published; the setup, the
+# Test run (everything, including Gemini when configured, but nothing is published; the setup, the
 # portable zip and the release text are kept as run artifacts):
 #   gh workflow run release.yml -f test=true
 #
@@ -74,12 +74,14 @@ jobs:
 
           go true "upstream $tag is not published in this fork"
 
-  # Gemini on a cheap Linux runner writes release-notes.json.
-  # No notes = no release.
+  # Gemini writes release-notes.json when configured; otherwise the release uses the
+  # official upstream release notes.
   plan:
     needs: gate
     if: needs.gate.outputs.go == 'true' && inputs.release_notes == ''
-    # A test run still builds when Gemini is down (no notes).
+    outputs:
+      has_notes: ${{ steps.ai.outcome == 'success' }}
+    # A test run still builds with upstream notes if Gemini is unavailable.
     continue-on-error: ${{ inputs.test == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -93,7 +95,7 @@ jobs:
         run: git fetch origin refs/notes/release:refs/notes/release || true
       - name: Gemini - release notes
         id: ai
-        if: ${{ inputs.test != true || env.GEMINI_API_KEY != '' }}
+        if: ${{ env.GEMINI_API_KEY != '' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,8 +195,8 @@ jobs:
         run: ./Build/seal-dicta-key.ps1
 
       - uses: actions/download-artifact@v8
-        if: inputs.release_notes == ''
-        continue-on-error: ${{ inputs.test == true }}   # no notes when Gemini was down
+        if: inputs.release_notes == '' && needs.plan.outputs.has_notes == 'true'
+        continue-on-error: ${{ inputs.test == true }}   # allow a test build if the notes artifact is unavailable
         with:
           name: release-notes
 
@@ -257,7 +259,20 @@ jobs:
           } elseif (Test-Path release-notes.json) {
             ./.github/scripts/notes-to-markdown.ps1 -Json release-notes.json -Out release-notes.md
           } else {
-            Set-Content release-notes.md 'Build of the official KleiKodesh source release.' -Encoding utf8
+            $tag = 'v${{ needs.gate.outputs.version }}'
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/KleiKodesh/KleiKodeshProject/releases/tags/$tag" -Headers @{
+              Accept = 'application/vnd.github+json'
+              'X-GitHub-Api-Version' = '2022-11-28'
+              'User-Agent' = 'KleiKodeshProject-Release'
+            }
+            $notes = [string]$release.body
+            if ([string]::IsNullOrWhiteSpace($notes)) {
+              Write-Warning "Upstream release $tag has no notes; using a generic build note."
+              $notes = "Build of the official KleiKodesh source release $tag."
+            } else {
+              Write-Host "Using release notes from upstream $tag."
+            }
+            [System.IO.File]::WriteAllText('release-notes.md', $notes.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
           }
 
       - name: Keep the files (test run)
