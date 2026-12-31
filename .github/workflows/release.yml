@@ -244,6 +244,8 @@ jobs:
         shell: pwsh
         run: |
           $zip = Get-ChildItem Build/releases -Filter 'KitveiHakodeshPortable-*.zip' | Select-Object -First 1
+          python -I -X utf8 -c 'import sys, zipfile; archive = zipfile.ZipFile(sys.argv[1]); damaged = archive.testzip(); print(f"ZIP integrity: {len(archive.infolist())} entries, damaged entry: {damaged}"); sys.exit(damaged is not None)' $zip.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'portable ZIP integrity check failed' }
           $portable = Join-Path $env:RUNNER_TEMP 'portable-check'
           Expand-Archive $zip.FullName $portable -Force
           python -I -X utf8 .github/scripts/check_native_imports.py (Join-Path $env:RUNNER_TEMP 'setup-sandbox/Install') $portable

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -32,15 +33,16 @@ namespace KitveiHakodesh.Core.HebrewBooks
         /// <summary>
         /// The word index over each book's title, author and categories, AFTER the catalog
         /// tokenizer (abbreviations expanded, punctuation and vowel points dropped, lowercased):
-        /// contentless; rowid = the book's place in title order (<see cref="OrderTable"/>), so
-        /// the first hits by title are the smallest rowids and no hit list is ever sorted.
+        /// contentless; rowid = the book's place in global Hebrew-first title order
+        /// (<see cref="OrderTable"/>), so the first hits by title are the smallest rowids and
+        /// no hit list is ever sorted.
         /// Tokenizer 'ascii' splits only at the spaces between our tokens. Built by
         /// <see cref="BuildSearchIndex"/> in CI whenever the catalog or the tokenizer changes
         /// (.github/workflows/hebrewbooks-catalog-index.yml).
         /// </summary>
         private const string SearchTable = "hebrewBooksSearch";
 
-        /// <summary>rank (= the index rowid, title order) -> book id.</summary>
+        /// <summary>rank (= the index rowid, Hebrew-first title order) -> book id.</summary>
         private const string OrderTable = "hebrewBooksSearchOrder";
 
         /// <summary>Every distinct index word, as a plain table: scanning it for a fragment is
@@ -67,9 +69,9 @@ namespace KitveiHakodesh.Core.HebrewBooks
         private const string SearchTextExpression =
             "coalesce(title,'') || ' ' || coalesce(author,'') || ' ' || coalesce(categories,'')";
 
-        /// <summary>Title order; id breaks ties so the order is stable.</summary>
+        /// <summary>Source rows; BuildSearchIndex applies the global Hebrew-first title order.</summary>
         private const string SelectSearchTextSourceSql =
-            "SELECT id, " + SearchTextExpression + " FROM hebrewBooks ORDER BY title, id";
+            "SELECT id, coalesce(title,''), " + SearchTextExpression + " FROM hebrewBooks";
 
         private const string OptimizeSearchTableSql =
             "INSERT INTO " + SearchTable + "(" + SearchTable + ") VALUES('optimize')";
@@ -164,7 +166,7 @@ namespace KitveiHakodesh.Core.HebrewBooks
 
         /// <summary>
         /// Books whose title, author or categories contain EVERY word of the query.
-        /// Sorted by title, capped at <paramref name="limit"/>.
+        /// Sorted Hebrew-first by title, capped at <paramref name="limit"/>.
         ///
         /// With a <paramref name="session"/> (search-as-you-type), a query that only narrows the
         /// session's previous one (see <see cref="Narrows"/>) checks just the previous hits instead
@@ -198,7 +200,7 @@ namespace KitveiHakodesh.Core.HebrewBooks
             session?.Remember(tokens, matches);
             if (matches.Count == 0) return books;
 
-            // Ranks are title order: the first `limit` ranks are the page, no sort of the hits.
+            // Ranks use the catalog's global Hebrew-first title order.
             var page = new List<int>(matches);
             page.Sort();
             if (page.Count > limit) page.RemoveRange(limit, page.Count - limit);
@@ -238,7 +240,7 @@ namespace KitveiHakodesh.Core.HebrewBooks
         }
 
         /// <summary>
-        /// Reads one title-ordered window of the bundled catalog. The cursor is the last rank
+        /// Reads one globally ordered window of the bundled catalog. The cursor is the last rank
         /// returned by the preceding window, so browsing never loads the full catalog.
         /// </summary>
         public (List<HebrewBook> Books, int? NextRank) Browse(int? afterRank, int limit = 100,
@@ -427,15 +429,21 @@ namespace KitveiHakodesh.Core.HebrewBooks
             using var connection = new SqliteConnection("Data Source=" + databasePath);
             connection.Open();
 
-            // In title order: a row's place in this list is its rank (the index rowid).
-            var rows = new List<(long Id, string Text)>();
+            // Materialize the rows once during index construction so browse pages share one
+            // deterministic Hebrew-first order instead of sorting each page independently.
+            var rows = new List<(long Id, string Title, string SortTitle, string Text)>();
             using (var select = connection.CreateCommand())
             {
                 select.CommandText = SelectSearchTextSourceSql;
                 using var reader = select.ExecuteReader();
                 while (reader.Read())
-                    rows.Add((reader.GetInt64(0), string.Join(" ", SeforimDbCatalogTextNormalizer.Tokenize(reader.GetString(1)))));
+                {
+                    string title = reader.GetString(1);
+                    rows.Add((reader.GetInt64(0), title, CreateTitleSortKey(title),
+                        string.Join(" ", SeforimDbCatalogTextNormalizer.Tokenize(reader.GetString(2)))));
+                }
             }
+            rows.Sort(CompareCatalogRows);
 
             string hash;
             using (var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256))
@@ -493,6 +501,43 @@ namespace KitveiHakodesh.Core.HebrewBooks
             finish.CommandText = "VACUUM";
             finish.ExecuteNonQuery();
             return true;
+        }
+
+        private static readonly CompareInfo HebrewTitleComparer = CultureInfo.GetCultureInfo("he-IL").CompareInfo;
+        private static readonly CompareInfo EnglishTitleComparer = CultureInfo.GetCultureInfo("en-US").CompareInfo;
+        private const CompareOptions TitleCompareOptions =
+            CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreSymbols;
+
+        private static int CompareCatalogRows((long Id, string Title, string SortTitle, string Text) left,
+            (long Id, string Title, string SortTitle, string Text) right)
+        {
+            int leftGroup = TitleGroup(left.Title);
+            int rightGroup = TitleGroup(right.Title);
+            int groupOrder = leftGroup.CompareTo(rightGroup);
+            if (groupOrder != 0) return groupOrder;
+
+            CompareInfo comparer = leftGroup == 0 ? HebrewTitleComparer : EnglishTitleComparer;
+            int titleOrder = comparer.Compare(left.SortTitle, right.SortTitle, TitleCompareOptions);
+            return titleOrder != 0 ? titleOrder : left.Id.CompareTo(right.Id);
+        }
+
+        private static string CreateTitleSortKey(string title)
+        {
+            var key = new StringBuilder(title.Length);
+            foreach (char character in title)
+                if (char.IsLetter(character)) key.Append(character);
+            return key.ToString();
+        }
+
+        private static int TitleGroup(string title)
+        {
+            foreach (char character in title)
+            {
+                if (!char.IsLetter(character)) continue;
+                if (character >= '\u05D0' && character <= '\u05EA') return 0;
+                return 1;
+            }
+            return 1;
         }
 
         /// <summary>The catalog titles of <paramref name="ids"/> (ids the catalog does not list are left out).</summary>

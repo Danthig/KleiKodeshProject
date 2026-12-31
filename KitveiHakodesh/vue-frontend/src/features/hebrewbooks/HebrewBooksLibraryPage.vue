@@ -8,8 +8,9 @@ import InputSpinner from '@/components/InputSpinner.vue'
 import LoadingAnimation from '@/components/LoadingAnimation.vue'
 import MessageBanner from '@/components/MessageBanner.vue'
 import PdfReaderView from '@/features/pdf-reader/PdfReaderView.vue'
+import HebrewBooksListItem from './HebrewBooksListItem.vue'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { disposeLocalFileHost, fetchHbPdfUrl, hbBrowse, hbSearch, openOfflineHbPdf, pickFolder } from '@/webview-host/bridge'
+import { disposeLocalFileHost, fetchHbPdfUrl, hbBrowse, hbSearch, openOfflineHbPdf, pickFolder, revealHbLocalFile } from '@/webview-host/bridge'
 import type { HebrewBook } from './hebrewBooksCatalog'
 import { buildHebrewBooksLibraryRows } from './hebrewBooksLibrary'
 
@@ -195,6 +196,7 @@ async function downloadSelectedBook() {
       if (result.url) releaseServedFile(result.path ?? null)
       return
     }
+
     if (!result.url) {
       openError.value = result.notFound
         ? t('hebrewBooks.error.notOnServer')
@@ -217,6 +219,25 @@ async function downloadSelectedBook() {
       downloading.value = false
     }
   }
+}
+
+function revealBookInFolder(book: HebrewBook) {
+  if (!folder.value) return
+  void revealHbLocalFile(String(book.id), folder.value).then((result) => {
+    if (result.error || result.notFound) {
+      console.error(`[hebrewbooks-library] could not reveal local book ${book.id}`, result)
+    }
+  }).catch((error) => {
+    console.error(`[hebrewbooks-library] could not reveal local book ${book.id}`, error)
+  })
+}
+
+async function downloadBook(book: HebrewBook) {
+  if (selectedBook.value?.id !== book.id) {
+    await openBook(book)
+    if (selectedBook.value?.id !== book.id) return
+  }
+  await downloadSelectedBook()
 }
 
 onBeforeUnmount(() => {
@@ -278,20 +299,16 @@ onBeforeUnmount(() => {
             <div v-if="rows[index]?.kind === 'letter'" class="hb-library-letter">
               {{ rows[index]?.letter === '#' ? $t('hebrewBooks.library.other') : rows[index]?.letter }}
             </div>
-            <button
+            <HebrewBooksListItem
               v-else-if="rows[index]?.kind === 'book'"
-              type="button"
-              class="hb-library-book"
-              :class="{ 'is-selected': selectedBook?.id === rows[index]?.book.id }"
-              :title="rows[index]?.book.title"
-              :aria-current="selectedBook?.id === rows[index]?.book.id ? 'true' : undefined"
-              @click="openBook(rows[index]!.book)"
-            >
-              <span class="hb-library-book-title">{{ rows[index]?.book.title }}</span>
-              <span v-if="rows[index]?.book.hasLocalFile" class="hb-library-offline">
-                {{ $t('hebrewBooks.library.offline') }}
-              </span>
-            </button>
+              :book="rows[index]!.book"
+              :focused="selectedBook?.id === rows[index]?.book.id"
+              :has-local-file="rows[index]!.book.hasLocalFile"
+              :downloading="downloading && selectedBook?.id === rows[index]?.book.id"
+              @book-clicked="(book) => openBook(book)"
+              @download-clicked="downloadBook"
+              @reveal-clicked="revealBookInFolder"
+            />
           </template>
         </WindowedScroller>
         <nav v-if="!isSearching && !loadError" class="hb-library-pages" :aria-label="$t('hebrewBooks.library.pagination')">
@@ -483,46 +500,6 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
-}
-
-.hb-library-book {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 14px;
-  overflow: hidden;
-  border: 0;
-  background: transparent;
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 12px;
-  text-align: start;
-  cursor: pointer;
-}
-
-.hb-library-book:hover,
-.hb-library-book.is-selected {
-  background: var(--hover-bg);
-}
-
-.hb-library-book.is-selected {
-  color: var(--accent-color);
-  font-weight: 600;
-}
-
-.hb-library-book-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hb-library-offline {
-  flex: none;
-  color: var(--status-success, #2e9d5b);
-  font-size: 10px;
 }
 
 .hb-library-state,

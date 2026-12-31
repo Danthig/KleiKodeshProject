@@ -12,19 +12,17 @@ function withoutMarks(value: string): string {
 }
 
 function initialOf(title: string): string {
-  return withoutMarks(title).match(/[א-ת]/u)?.[0] ?? '#'
+  const initial = withoutMarks(title).match(/[א-תA-Za-z]/u)?.[0]
+  if (!initial) return '#'
+  return /[A-Za-z]/u.test(initial) ? initial.toUpperCase() : initial
 }
 
 export function buildHebrewBooksLibraryRows<T extends HebrewBooksLibraryBook>(
   books: readonly T[],
 ): HebrewBooksLibraryRow<T>[] {
-  const sorted = books
-    .slice()
-    .sort((a, b) => a.title.localeCompare(b.title, 'he', { sensitivity: 'base' }) || a.id - b.id)
-
   const rows: HebrewBooksLibraryRow<T>[] = []
   let previousLetter = ''
-  for (const book of sorted) {
+  for (const book of books) {
     const letter = initialOf(book.title)
     if (letter !== previousLetter) {
       rows.push({ kind: 'letter', key: `letter:${letter}`, letter })
