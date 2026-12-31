@@ -2,6 +2,8 @@
 # Build/build.ps1 builds the setup exe (notes built in) and the portable zip.
 # Start it from the Actions tab, with Build/build.bat (option 1), or:
 #   gh workflow run release.yml
+# To rebuild an existing tag, pass republish=true and the complete updated release notes.
+# Supply release_notes_json too when the installer "What's new" screen needs manual notes.
 # Test run (everything, including Gemini when configured, but nothing is published; the setup, the
 # portable zip and the release text are kept as run artifacts):
 #   gh workflow run release.yml -f test=true
@@ -23,13 +25,21 @@ on:
         description: Manual release notes in Markdown (skips Gemini)
         type: string
         default: ''
+      release_notes_json:
+        description: Structured bilingual notes for the installer's "What's new" screen
+        type: string
+        default: ''
+      republish:
+        description: Replace the existing release assets and move its tag to this commit
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   actions: write          # release-issue-check + drive-upload dispatches
 
 concurrency:
-  group: release
+  group: release-v2
   cancel-in-progress: false
 
 jobs:
@@ -45,6 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
           TEST_RUN: ${{ inputs.test == true }}
+          REPUBLISH: ${{ inputs.republish == true }}
         run: |
           set -euo pipefail
           go() { echo "go=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
@@ -57,7 +68,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            if [ "$TEST_RUN" != true ]; then go false "$tag already exists in this fork"; fi
+            if [ "$TEST_RUN" != true ] && [ "$REPUBLISH" != true ]; then go false "$tag already exists in this fork"; fi
+          elif [ "$TEST_RUN" != true ] && [ "$REPUBLISH" = true ]; then
+            go false "cannot republish $tag because no release exists in this fork"
           fi
           if [ "$SCHEDULED" != true ]; then go true "manual run for upstream $tag"; fi
 
@@ -200,6 +213,17 @@ jobs:
         with:
           name: release-notes
 
+      - name: Manual installer notes
+        if: inputs.release_notes_json != ''
+        shell: pwsh
+        env:
+          MANUAL_RELEASE_NOTES_JSON: ${{ inputs.release_notes_json }}
+        run: |
+          $raw = $env:MANUAL_RELEASE_NOTES_JSON
+          $notes = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+          if (@($notes.sections).Count -eq 0) { throw 'Manual installer notes must contain at least one section.' }
+          [System.IO.File]::WriteAllText('release-notes.json', $raw, [System.Text.UTF8Encoding]::new($false))
+
       - name: Version
         id: version
         shell: pwsh
@@ -293,6 +317,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WEBSITE_DISPATCH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          REPUBLISH: ${{ inputs.republish }}
         run: |
           $tag = 'v${{ steps.version.outputs.version }}'
           $assets = @("Build/releases/KleiKodeshSetup-$tag.exe", "Build/releases/KitveiHakodeshPortable-$tag.zip")
@@ -303,9 +328,50 @@ jobs:
           }) -join "`n"
           [System.IO.File]::WriteAllText("Build/releases/SHA256SUMS", $sums + "`n", [System.Text.UTF8Encoding]::new($false))
           Get-Content Build/releases/SHA256SUMS
-          gh release create $tag --title "KleiKodesh $tag" --notes-file release-notes.md --target '${{ github.sha }}' `
-            @assets "Build/releases/SHA256SUMS"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:REPUBLISH -eq 'true') {
+            $backup = Join-Path $env:RUNNER_TEMP 'release-assets-backup'
+            New-Item -ItemType Directory -Path $backup | Out-Null
+            gh release download $tag --dir $backup
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $previousTagSha = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if (-not $previousTagSha) { throw "Could not read the current target of $tag." }
+            $assetNames = @("KleiKodeshSetup-$tag.exe", "KitveiHakodeshPortable-$tag.zip", "SHA256SUMS")
+            $previousAssets = @($assetNames | ForEach-Object { Join-Path $backup $_ })
+            $missingAssets = @($previousAssets | Where-Object { -not (Test-Path $_) })
+            if ($missingAssets) { throw "Existing release backup is missing: $($missingAssets -join ', ')" }
+
+            gh release upload $tag @assets "Build/releases/SHA256SUMS" --clobber
+            if ($LASTEXITCODE) {
+              $uploadExitCode = $LASTEXITCODE
+              gh release upload $tag @previousAssets --clobber
+              if ($LASTEXITCODE) { throw 'Release upload failed and restoring the previous assets also failed.' }
+              exit $uploadExitCode
+            }
+            git tag --force $tag '${{ github.sha }}'
+            if ($LASTEXITCODE) {
+              $tagExitCode = $LASTEXITCODE
+              gh release upload $tag @previousAssets --clobber
+              if ($LASTEXITCODE) { throw 'Tag update failed and restoring the previous assets also failed.' }
+              exit $tagExitCode
+            }
+            git push --force origin "refs/tags/$tag"
+            if ($LASTEXITCODE) {
+              $tagExitCode = $LASTEXITCODE
+              git tag --force $tag $previousTagSha
+              git push --force origin "refs/tags/$tag"
+              if ($LASTEXITCODE) { throw 'Tag update failed and restoring the previous tag also failed.' }
+              gh release upload $tag @previousAssets --clobber
+              if ($LASTEXITCODE) { throw 'Tag update failed and restoring the previous assets also failed.' }
+              exit $tagExitCode
+            }
+            gh release edit $tag --title "KleiKodesh $tag" --notes-file release-notes.md --verify-tag
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag --title "KleiKodesh $tag" --notes-file release-notes.md --target '${{ github.sha }}' `
+              @assets "Build/releases/SHA256SUMS"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
           # gh release create fires no release events with the Actions token, so start
           # the follow-ups here. The website repo needs its own token.
